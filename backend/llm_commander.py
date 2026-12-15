@@ -22,8 +22,9 @@ import httpx
 SYSTEM_PROMPT = """You are the System-2 Strategic Commander for a 3-agent 3D Capture-the-Flag team.
 Your fast System-1 RL controllers handle 25Hz dodging, aiming, and wall avoidance around your waypoints.
 Arena bounds: X in [-24, 24], Z in [-16, 16]. Blue base=[-20,0], Amber base=[20,0].
-Boost pads at [0,-14.2] and [0,14.2]. Repair pads at [-7.2,0] and [7.2,0].
+Boost pads at [0,-14.2] and [0,14.2]. Repair pads at [-7.2,0] and [7.2,0]. Ammo Depots (+4 cells) at [0,-6.4] and [0,6.4].
 Capture rule: Bring enemy_flag to your home base WHILE our_flag is at_base. Touching our dropped flag returns it instantly.
+Manage finite ammo: rotate low/dry bots (<=1 ammo) to Ammo Depots or base reload, and blitz when enemies run dry.
 
 Respond ONLY with valid JSON matching this schema:
 {
@@ -52,14 +53,27 @@ class StrategicCommander:
     """Async pluggable LLM Commander with rock-solid Tactical Utility fallback."""
 
     def __init__(self) -> None:
+        default_provider = os.environ.get("LLM_PROVIDER", "").strip().lower()
+        if not default_provider:
+            if os.environ.get("OLLAMA_API_KEY"):
+                default_provider = "ollama"
+            elif os.environ.get("GEMINI_API_KEY"):
+                default_provider = "gemini"
+            elif os.environ.get("OPENAI_API_KEY"):
+                default_provider = "openai"
+            else:
+                default_provider = "tactical"
+
         self.configs: Dict[str, CommanderConfig] = {
             "blue": CommanderConfig(
-                provider="tactical",
-                api_key=os.environ.get("GEMINI_API_KEY", "") or os.environ.get("OPENAI_API_KEY", ""),
+                provider=default_provider,
+                model=os.environ.get("OLLAMA_MODEL", ""),
+                base_url=os.environ.get("OLLAMA_BASE_URL", ""),
             ),
             "amber": CommanderConfig(
-                provider="tactical",
-                api_key=os.environ.get("GEMINI_API_KEY", "") or os.environ.get("OPENAI_API_KEY", ""),
+                provider=default_provider,
+                model=os.environ.get("OLLAMA_MODEL", ""),
+                base_url=os.environ.get("OLLAMA_BASE_URL", ""),
             ),
         }
         self._phase_counter: Dict[str, int] = {"blue": 0, "amber": 1}
@@ -87,22 +101,23 @@ class StrategicCommander:
         env_has_key = bool(
             (cfg.provider == "gemini" and os.environ.get("GEMINI_API_KEY"))
             or (cfg.provider == "openai" and os.environ.get("OPENAI_API_KEY"))
+            or (cfg.provider == "ollama" and os.environ.get("OLLAMA_API_KEY"))
         )
         return {
             "provider": cfg.provider,
-            "model": cfg.model or self._default_model(cfg.provider),
+            "model": cfg.model or self._default_model(cfg.provider, has_key=bool(cfg.api_key) or env_has_key),
             "has_api_key": bool(cfg.api_key) or env_has_key,
             "base_url": cfg.base_url,
         }
 
     @staticmethod
-    def _default_model(provider: str) -> str:
+    def _default_model(provider: str, has_key: bool = False) -> str:
         if provider == "gemini":
             return "gemini-2.5-flash"
         if provider == "openai":
             return "gpt-4o-mini"
         if provider == "ollama":
-            return "llama3.2"
+            return "gemma4:31b" if has_key else "llama3.2"
         return "tactical-utility-v2"
 
     async def decide(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
@@ -114,7 +129,9 @@ class StrategicCommander:
             try:
                 llm_plan = await self._call_external_llm(cfg, snapshot)
                 if llm_plan and "directives" in llm_plan:
-                    llm_plan["source"] = f"{cfg.provider}:{cfg.model or self._default_model(cfg.provider)}"
+                    has_key = bool(cfg.api_key or os.environ.get("OLLAMA_API_KEY"))
+                    used_model = cfg.model or self._default_model(cfg.provider, has_key=has_key)
+                    llm_plan["source"] = f"{cfg.provider}:{used_model}"
                     llm_plan["latency_ms"] = round((time.perf_counter() - t0) * 1000)
                     return llm_plan
             except Exception as exc:
@@ -130,10 +147,10 @@ class StrategicCommander:
 
     async def _call_external_llm(self, cfg: CommanderConfig, snapshot: Dict[str, Any]) -> Dict[str, Any]:
         user_msg = "Current CTF tactical snapshot:\n" + json.dumps(snapshot, separators=(",", ":"))
-        model = cfg.model or self._default_model(cfg.provider)
 
-        async with httpx.AsyncClient(timeout=4.5) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             if cfg.provider == "gemini":
+                model = cfg.model or self._default_model("gemini")
                 key = cfg.api_key or os.environ.get("GEMINI_API_KEY", "")
                 if not key:
                     raise ValueError("Missing Gemini API key")
@@ -156,6 +173,7 @@ class StrategicCommander:
                 return self._extract_json(raw_text)
 
             if cfg.provider == "openai":
+                model = cfg.model or self._default_model("openai")
                 key = cfg.api_key or os.environ.get("OPENAI_API_KEY", "")
                 base = (cfg.base_url or "https://api.openai.com/v1").rstrip("/")
                 headers = {"Content-Type": "application/json"}
@@ -179,18 +197,34 @@ class StrategicCommander:
                 return self._extract_json(raw_text)
 
             if cfg.provider == "ollama":
-                base = (cfg.base_url or "http://localhost:11434").rstrip("/")
+                key = cfg.api_key or os.environ.get("OLLAMA_API_KEY", "")
+                raw_base = (cfg.base_url or os.environ.get("OLLAMA_BASE_URL", "")).strip().rstrip("/")
+                if not raw_base:
+                    raw_base = "https://ollama.com" if key else "http://localhost:11434"
+                if raw_base.endswith("/api"):
+                    raw_base = raw_base[:-4]
+                is_cloud = "ollama.com" in raw_base
+                model = cfg.model or os.environ.get("OLLAMA_MODEL", "") or self._default_model("ollama", has_key=bool(key) or is_cloud)
+
+                headers = {"Content-Type": "application/json"}
+                if key:
+                    headers["Authorization"] = f"Bearer {key}"
+
+                payload: Dict[str, Any] = {
+                    "model": model,
+                    "stream": False,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_msg},
+                    ],
+                }
+                if not is_cloud:
+                    payload["format"] = "json"
+
                 resp = await client.post(
-                    f"{base}/api/chat",
-                    json={
-                        "model": model,
-                        "stream": False,
-                        "format": "json",
-                        "messages": [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_msg},
-                        ],
-                    },
+                    f"{raw_base}/api/chat",
+                    headers=headers,
+                    json=payload,
                 )
                 resp.raise_for_status()
                 raw_text = resp.json()["message"]["content"]
@@ -204,7 +238,13 @@ class StrategicCommander:
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
             cleaned = re.sub(r"\s*```$", "", cleaned)
-        return json.loads(cleaned)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            match = re.search(r"\{[\s\S]*\}", cleaned)
+            if match:
+                return json.loads(match.group(0))
+            raise
 
     def _tactical_utility_brain(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
         """Fast competitive utility strategist covering standoffs, escorts, pincers, and sustain."""

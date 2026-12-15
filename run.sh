@@ -9,4 +9,11 @@ if [ ! -d ".venv" ]; then
   .venv/bin/pip install -r requirements.txt
 fi
 
+if [ -f ".env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source ".env"
+  set +a
+fi
+
 exec .venv/bin/uvicorn backend.server:app --host 0.0.0.0 --port "${PORT:-8000}"

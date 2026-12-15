@@ -19,9 +19,20 @@ uvicorn backend.server:app --host 0.0.0.0 --port 8000
 
 Then open `http://localhost:8000` in your browser.
 
-## Connecting an External LLM Commander
+## Connecting an External LLM Commander (Ollama Cloud, Gemini, OpenAI)
 
 Out of the box, both teams use the instant **Built-in Tactical Utility Brain** (no API key needed). To connect a live LLM:
-1. Click **LLM API** in the left **Squadron Architectures** panel (or export `GEMINI_API_KEY` / `OPENAI_API_KEY` before starting the server).
-2. Choose **Google Gemini**, **OpenAI / Compatible API**, or **Local Ollama** (`http://localhost:11434`).
-3. Try pitting **Cobalt: `Hybrid (LLM + RL)`** against **Amber: `RL Reflexes Only`** or **`Untrained Rookie`** to see how macro strategy + micro reflexes outperform either layer alone.
+
+### Option A: Ollama Cloud (via `.env` or environment variable)
+Create a `.env` file (already gitignored) in the project root:
+```env
+OLLAMA_API_KEY=your_ollama_cloud_api_key
+OLLAMA_MODEL=gemma4:31b
+```
+Then start `./run.sh` — both squadrons will automatically use Ollama Cloud (`https://ollama.com/api/chat`).
+
+### Option B: Switch Live in the Browser UI
+1. Click **LLM API** in the left **Squadron Architectures** panel.
+2. Choose **Ollama (Cloud or Local)**, **Google Gemini**, or **OpenAI / Compatible API**.
+3. Paste your API key (stored in server memory only) and click **Apply Commander**.
+4. Try pitting **Cobalt: `Hybrid (LLM + RL)`** against **Amber: `RL Reflexes Only`** or **`Untrained Rookie`** to see how macro strategy + micro reflexes outperform either layer alone.

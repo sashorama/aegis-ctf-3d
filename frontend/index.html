@@ -230,20 +230,20 @@
           <option value="tactical">Built-in Tactical Utility Brain (No Key Needed)</option>
           <option value="gemini">Google Gemini API (gemini-2.5-flash)</option>
           <option value="openai">OpenAI / Compatible API (gpt-4o-mini / Groq / vLLM)</option>
-          <option value="ollama">Local Ollama (http://localhost:11434)</option>
+          <option value="ollama">Ollama (Cloud https://ollama.com or Local localhost:11434)</option>
         </select>
       </div>
       <div class="form-field">
         <label for="llm-model-input">Model Name (optional override)</label>
-        <input id="llm-model-input" class="text-input" type="text" placeholder="e.g. gemini-2.5-flash, gpt-4o-mini, llama3.2" />
+        <input id="llm-model-input" class="text-input" type="text" placeholder="e.g. gemma4:31b, gpt-oss:120b, gemini-2.5-flash, llama3.2" />
       </div>
       <div class="form-field">
         <label for="llm-key-input">API Key (kept in server memory only, optional if env set)</label>
-        <input id="llm-key-input" class="text-input" type="password" placeholder="Paste API key if using Gemini or OpenAI" />
+        <input id="llm-key-input" class="text-input" type="password" placeholder="Paste Gemini, OpenAI, or Ollama Cloud API key" />
       </div>
       <div class="form-field">
-        <label for="llm-url-input">Custom Base URL (optional, for Ollama / Groq / OpenRouter)</label>
-        <input id="llm-url-input" class="text-input" type="text" placeholder="e.g. http://localhost:11434 or https://api.openai.com/v1" />
+        <label for="llm-url-input">Custom Base URL (optional, auto-picks https://ollama.com if Ollama key set)</label>
+        <input id="llm-url-input" class="text-input" type="text" placeholder="e.g. https://ollama.com or http://localhost:11434" />
       </div>
       <div class="modal-actions">
         <button id="close-llm-modal-btn" class="btn" type="button">Cancel</button>
