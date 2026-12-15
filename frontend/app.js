@@ -543,7 +543,8 @@ function syncFrame(frame) {
       vis.torso.scale.setScalar(0.92 + 0.08 * hpRatio);
 
       const roleShort = ag.role.slice(0, 3);
-      vis.badgeTextEl.textContent = `${ag.id} · ${roleShort} · ${Math.round(ag.hp)}`;
+      const ammoTag = ag.ammo !== undefined ? (ag.ammo === 0 ? ' · DRY' : ` · ${ag.ammo}⚡`) : '';
+      vis.badgeTextEl.textContent = `${ag.id} · ${roleShort} · ${Math.round(ag.hp)}${ammoTag}`;
       vis.thoughtEl.textContent = ag.carrying_flag ? 'CARRYING FLAG HOME!' : ag.thought;
     }
 
