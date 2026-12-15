@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aegis CTF 3D — Hybrid LLM + RL Competitive Arena</title>
+  <meta name="description" content="Real-time 3D Capture-the-Flag arena combining System-2 LLM Strategic Commanders with System-1 CPU Reinforcement Learning agents." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101722'/%3E%3Cpath d='M7 23L16 7l9 16H7z' fill='%23249cf2'/%3E%3Ccircle cx='16' cy='18' r='3.5' fill='%23f47925'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <main id="arena-stage" aria-label="3D Capture the Flag Simulation">
+    <canvas id="arena-canvas"></canvas>
+    <div id="world-labels"></div>
+  </main>
+
+  <div class="hud-layer">
+    <!-- Top Match & Controls Bar -->
+    <header class="hud-panel top-bar">
+      <div class="brand-block">
+        <h1>Aegis CTF 3D</h1>
+        <span class="arch-tag" id="conn-badge">LLM + RL</span>
+      </div>
+
+      <section class="scoreboard" aria-label="Match Scoreboard">
+        <div class="team-score-box">
+          <span class="team-name blue">Cobalt</span>
+          <span class="score-num" id="score-blue">0</span>
+        </div>
+        <div class="match-clock-box">
+          <span class="round-label" id="round-display">Round 1</span>
+          <span class="clock-digits" id="clock-display">01:50</span>
+        </div>
+        <div class="team-score-box">
+          <span class="score-num" id="score-amber">0</span>
+          <span class="team-name amber">Amber</span>
+        </div>
+      </section>
+
+      <nav class="toolbar-actions" aria-label="Simulation Controls">
+        <select id="camera-mode-select" class="select-ctrl" aria-label="Camera View">
+          <option value="orbit">Cam: Free Orbit</option>
+          <option value="overhead">Cam: Tactical Overhead</option>
+          <option value="action">Cam: Follow Action</option>
+          <option value="chase">Cam: Bot Chase</option>
+        </select>
+
+        <button id="speed-0-btn" class="btn" type="button" title="Pause">II</button>
+        <button id="speed-1-btn" class="btn active" type="button">1x</button>
+        <button id="speed-2-btn" class="btn" type="button">2x</button>
+        <button id="speed-4-btn" class="btn" type="button">4x</button>
+
+        <button id="train-rl-btn" class="btn btn-train" type="button">Train RL (+18k)</button>
+        <button id="pilot-b1-btn" class="btn btn-pilot" type="button">Pilot B1</button>
+        <button id="toggle-waypoints-btn" class="btn active" type="button" title="Toggle 3D LLM Waypoints">Plans</button>
+        <button id="toggle-panels-btn" class="btn" type="button" title="Hide or Show Drawers">HUD</button>
+        <button id="reset-match-btn" class="btn" type="button">Reset</button>
+      </nav>
+    </header>
+
+    <!-- Middle Side Drawers -->
+    <div class="mid-workspace">
+      <!-- Left Drawer: Team Brains, RL Training Curve & Commander Radio -->
+      <aside id="left-drawer" class="hud-panel side-drawer" aria-label="Strategy and RL Training">
+        <div class="team-config-block">
+          <div class="section-header">
+            <span class="section-title">Squadron Architectures</span>
+            <button id="open-llm-modal-btn" class="btn" type="button">LLM API</button>
+          </div>
+
+          <div class="team-row">
+            <span class="team-row-label blue">Cobalt</span>
+            <select id="mode-blue-select" class="select-ctrl" aria-label="Cobalt Architecture">
+              <option value="hybrid">Hybrid (LLM + RL)</option>
+              <option value="rl_only">RL Reflexes Only</option>
+              <option value="rookie">Untrained Rookie</option>
+            </select>
+          </div>
+
+          <div class="team-row">
+            <span class="team-row-label amber">Amber</span>
+            <select id="mode-amber-select" class="select-ctrl" aria-label="Amber Architecture">
+              <option value="hybrid">Hybrid (LLM + RL)</option>
+              <option value="rl_only">RL Reflexes Only</option>
+              <option value="rookie">Untrained Rookie</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div>
+          <div class="section-header">
+            <span class="section-title">System-1 CPU PPO Reflexes</span>
+            <button id="reset-rl-btn" class="btn" type="button" title="Reset neural policy to untrained rookie">Wipe RL</button>
+          </div>
+          <div class="metrics-row" style="margin-bottom:6px;">
+            <span>Steps: <strong class="metric-val" id="rl-steps-val">0</strong></span>
+            <span>Updates: <strong class="metric-val" id="rl-updates-val">0</strong></span>
+            <span>Wins: <strong class="metric-val" id="match-wins-val">0-0</strong></span>
+          </div>
+          <canvas id="rl-sparkline" width="295" height="54"></canvas>
+        </div>
+
+        <div class="divider"></div>
+
+        <div style="display:flex;flex-direction:column;min-height:0;">
+          <div class="section-header">
+            <span class="section-title">System-2 Commander Radio</span>
+            <span id="provider-summary" style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);">tactical</span>
+          </div>
+          <div id="comms-feed" class="comms-feed"></div>
+        </div>
+      </aside>
+
+      <!-- Right Drawer: Live Selected Agent System-2 + System-1 Telemetry -->
+      <aside id="right-drawer" class="hud-panel side-drawer" aria-label="Selected Agent Telemetry">
+        <div>
+          <div class="section-header">
+            <span class="section-title">Inspect Bot (Click 3D or Roster)</span>
+          </div>
+          <div class="roster-strip" id="roster-strip">
+            <button class="roster-btn blue selected" data-agent="B1" id="roster-B1" type="button">B1</button>
+            <button class="roster-btn blue" data-agent="B2" id="roster-B2" type="button">B2</button>
+            <button class="roster-btn blue" data-agent="B3" id="roster-B3" type="button">B3</button>
+            <button class="roster-btn amber" data-agent="A1" id="roster-A1" type="button">A1</button>
+            <button class="roster-btn amber" data-agent="A2" id="roster-A2" type="button">A2</button>
+            <button class="roster-btn amber" data-agent="A3" id="roster-A3" type="button">A3</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div>
+          <div class="section-header">
+            <span class="section-title">System-2 Strategic Order</span>
+            <span id="insp-agent-title" style="font-family:var(--font-mono);font-weight:700;color:var(--cobalt);">B1</span>
+          </div>
+          <div class="inspector-kv">
+            <span class="inspector-k">Assigned Role</span>
+            <span class="inspector-v" id="insp-role">STRIKER</span>
+          </div>
+          <div class="inspector-kv">
+            <span class="inspector-k">Target Waypoint</span>
+            <span class="inspector-v" id="insp-waypoint">(0.0, 0.0)</span>
+          </div>
+          <div class="inspector-kv">
+            <span class="inspector-k">Aggression</span>
+            <span class="inspector-v" id="insp-aggression">0.80</span>
+          </div>
+          <div class="inspector-kv">
+            <span class="inspector-k">Hull / Scoreline</span>
+            <span class="inspector-v" id="insp-kda">100 HP · 0K / 0D / 0C</span>
+          </div>
+          <div style="margin-top:5px;padding:6px 8px;border-radius:6px;background:hsla(215,25%,9%,0.65);font-size:11.5px;color:var(--text-secondary);" id="insp-thought">
+            Awaiting directive...
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div>
+          <div class="section-header">
+            <span class="section-title">System-1 RL Neural Output</span>
+            <span id="insp-aim-mode" style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);">Aim: Lead</span>
+          </div>
+          <div class="prob-bar-group">
+            <div class="prob-row">
+              <span>Move Policy</span>
+              <div class="prob-track"><div id="bar-move" class="prob-fill" style="width:45%"></div></div>
+              <span id="val-move" style="font-family:var(--font-mono);text-align:right;">45%</span>
+            </div>
+            <div class="prob-row">
+              <span>Fire Trigger</span>
+              <div class="prob-track"><div id="bar-fire" class="prob-fill" style="width:30%"></div></div>
+              <span id="val-fire" style="font-family:var(--font-mono);text-align:right;">30%</span>
+            </div>
+            <div class="prob-row">
+              <span>Dash Dodge</span>
+              <div class="prob-track"><div id="bar-dash" class="prob-fill" style="width:12%"></div></div>
+              <span id="val-dash" style="font-family:var(--font-mono);text-align:right;">12%</span>
+            </div>
+          </div>
+          <div class="inspector-kv" style="margin-top:6px;">
+            <span class="inspector-k">Critic State Value V(s)</span>
+            <span class="inspector-v" id="insp-value">0.00</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Bottom Event & Controls Strip -->
+    <footer class="bottom-bar">
+      <div class="hud-panel event-ticker" id="event-ticker">
+        <span>LIVE</span>
+        <span id="ticker-text">Drag to orbit 3D arena · Scroll to zoom · Click any bot to inspect its LLM + RL brain</span>
+      </div>
+      <div class="hud-panel pilot-hint" id="pilot-hint" style="display:none;">
+        Piloting <strong>B1</strong>: WASD Move · Mouse Aim · Click/Space Fire · Shift Dash
+      </div>
+    </footer>
+  </div>
+
+  <!-- Pluggable LLM Provider Modal -->
+  <div id="llm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="llm-modal-title">
+    <div class="modal-dialog">
+      <h2 id="llm-modal-title">Configure System-2 LLM Commander</h2>
+      <div class="form-field">
+        <label for="llm-team-select">Apply To Squadron</label>
+        <select id="llm-team-select" class="select-ctrl">
+          <option value="both">Both Squadrons (Cobalt &amp; Amber)</option>
+          <option value="blue">Cobalt Squadron Only</option>
+          <option value="amber">Amber Squadron Only</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="llm-provider-select">Strategic Brain Provider</label>
+        <select id="llm-provider-select" class="select-ctrl">
+          <option value="tactical">Built-in Tactical Utility Brain (No Key Needed)</option>
+          <option value="gemini">Google Gemini API (gemini-2.5-flash)</option>
+          <option value="openai">OpenAI / Compatible API (gpt-4o-mini / Groq / vLLM)</option>
+          <option value="ollama">Local Ollama (http://localhost:11434)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="llm-model-input">Model Name (optional override)</label>
+        <input id="llm-model-input" class="text-input" type="text" placeholder="e.g. gemini-2.5-flash, gpt-4o-mini, llama3.2" />
+      </div>
+      <div class="form-field">
+        <label for="llm-key-input">API Key (kept in server memory only, optional if env set)</label>
+        <input id="llm-key-input" class="text-input" type="password" placeholder="Paste API key if using Gemini or OpenAI" />
+      </div>
+      <div class="form-field">
+        <label for="llm-url-input">Custom Base URL (optional, for Ollama / Groq / OpenRouter)</label>
+        <input id="llm-url-input" class="text-input" type="text" placeholder="e.g. http://localhost:11434 or https://api.openai.com/v1" />
+      </div>
+      <div class="modal-actions">
+        <button id="close-llm-modal-btn" class="btn" type="button">Cancel</button>
+        <button id="save-llm-modal-btn" class="btn active" type="button">Apply Commander</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
