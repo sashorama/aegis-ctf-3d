@@ -78,6 +78,7 @@ const AIM_LABELS = ['Forward Scout', 'Lead Nearest', 'Priority Carrier', 'Peek L
 // --- App State ---
 let ws = null;
 let mapBuilt = false;
+let latestMapData = null;
 let latestFrame = null;
 let latestStatus = null;
 let selectedAgentId = 'B1';
@@ -156,9 +157,19 @@ ringFxGeo.rotateX(-Math.PI * 0.5);
 function buildArenaGeometry(mapData) {
   if (mapBuilt) return;
   mapBuilt = true;
+  latestMapData = mapData;
 
   const W = mapData.half_w * 2;
   const D = mapData.half_d * 2;
+  const camDist = Math.max(34, mapData.half_w * 1.45);
+  controls.maxDistance = Math.max(76, camDist * 2.1);
+  if (cameraMode === 'orbit') {
+    camera.position.set(0, camDist * 0.88, camDist * 0.98);
+    controls.target.set(0, 0.5, 0);
+  } else if (cameraMode === 'overhead') {
+    camera.position.set(0, camDist * 1.32, 4);
+    controls.target.set(0, 0, 0);
+  }
 
   // Main Tactical Slate Floor
   const floorGeo = new THREE.BoxGeometry(W, 0.6, D);
@@ -173,13 +184,15 @@ function buildArenaGeometry(mapData) {
   arenaGroup.add(floorMesh);
 
   // Subtle Territory Floor Zones & Center Line
-  const zoneGeo = new THREE.PlaneGeometry(11.5, D - 1.2);
+  const zoneWidth = mapData.half_w * 0.48;
+  const zoneOffset = mapData.half_w * 0.75;
+  const zoneGeo = new THREE.PlaneGeometry(zoneWidth, D - 1.2);
   zoneGeo.rotateX(-Math.PI * 0.5);
   const blueZone = new THREE.Mesh(
     zoneGeo,
     new THREE.MeshStandardMaterial({ color: 0x18324d, roughness: 0.84 })
   );
-  blueZone.position.set(-18.0, 0.01, 0);
+  blueZone.position.set(-zoneOffset, 0.01, 0);
   blueZone.receiveShadow = true;
   arenaGroup.add(blueZone);
 
@@ -187,7 +200,7 @@ function buildArenaGeometry(mapData) {
     zoneGeo,
     new THREE.MeshStandardMaterial({ color: 0x38251c, roughness: 0.84 })
   );
-  amberZone.position.set(18.0, 0.01, 0);
+  amberZone.position.set(zoneOffset, 0.01, 0);
   amberZone.receiveShadow = true;
   arenaGroup.add(amberZone);
 
@@ -525,7 +538,20 @@ function syncFrame(frame) {
     pv.ring.material.opacity = p.active ? 0.85 : 0.16;
   }
 
-  // Agents
+  // Agents (rebuild roster strip if team size/ids change)
+  const agentKey = frame.agents.map((a) => a.id).join(',');
+  if (rosterStrip.dataset.agentKey !== agentKey) {
+    rosterStrip.dataset.agentKey = agentKey;
+    rosterStrip.innerHTML = frame.agents
+      .map(
+        (a) =>
+          `<button class="roster-btn ${a.team === 'blue' ? 'blue' : 'amber'}${a.id === selectedAgentId ? ' selected' : ''}" data-agent="${a.id}" id="roster-${a.id}" type="button">${a.id}</button>`
+      )
+      .join('');
+    if (!frame.agents.some((a) => a.id === selectedAgentId) && frame.agents.length > 0) {
+      selectedAgentId = frame.agents[0].id;
+    }
+  }
   for (const ag of frame.agents) {
     const vis = getOrCreateAgentVisual(ag);
     vis.data = ag;
@@ -809,11 +835,13 @@ togglePanelsBtn.addEventListener('click', () => {
 
 cameraModeSelect.addEventListener('change', () => {
   cameraMode = cameraModeSelect.value;
+  const hw = latestMapData ? latestMapData.half_w : 24;
+  const camDist = Math.max(34, hw * 1.45);
   if (cameraMode === 'overhead') {
-    camera.position.set(0, 44, 4);
+    camera.position.set(0, camDist * 1.32, 4);
     controls.target.set(0, 0, 0);
   } else if (cameraMode === 'orbit') {
-    camera.position.set(0, 31, 34);
+    camera.position.set(0, camDist * 0.88, camDist * 0.98);
     controls.target.set(0, 0.5, 0);
   }
 });

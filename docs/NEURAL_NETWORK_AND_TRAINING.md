@@ -6,14 +6,14 @@
 
 ## 1. Current Project State & Architecture Overview
 
-**Aegis CTF 3D** is a real-time **3v3 Capture-the-Flag** competitive simulation running on standard CPUs. It pairs two distinct decision-making layers in a dual-system architecture:
+**Aegis CTF 3D** is a real-time **Capture-the-Flag** competitive simulation running on standard CPUs (configurable via `config/arena.json`, currently defaulting to **7v7** on a **`72 × 48`** stadium; supports `3v3` `48 × 32` through `12v12`). It pairs two distinct decision-making layers in a dual-system architecture:
 
-1. **System 1 — Fast Motor Reflexes ([`backend/rl_agent.py`](../backend/rl_agent.py)):** A compact `48,531`-parameter PyTorch Actor-Critic MLP running at **25 Hz** (`40 ms` ticks). It handles micro-navigation, obstacle avoidance, reactive dash-dodging, target leading, and blaster firing.
-2. **System 2 — Strategic Commander & Meta-Coach ([`backend/llm_commander.py`](../backend/llm_commander.py)):** An asynchronous macro-strategist operating at ~**0.25 Hz** (every `3.8 s` or `1.1 s` after major flag events). It reads a compact JSON tactical snapshot, assigns roles (`STRIKER`, `INTERCEPTOR`, `GUARDIAN`, `SCAVENGER`), sets 2D arena waypoints, and adjusts reward shaping weights between rounds.
+1. **System 1 — Fast Motor Reflexes ([`backend/rl_agent.py`](../backend/rl_agent.py)):** A **`2×512`** (`587,283`-parameter / `2.24 MB` float32) PyTorch Actor-Critic MLP running at **25 Hz** (`40 ms` ticks). It handles micro-navigation, obstacle avoidance, reactive dash-dodging, target leading, and blaster firing. *(Compact `2×128` baseline = `48,531` params.)*
+2. **System 2 — Strategic Commander & Meta-Coach ([`backend/llm_commander.py`](../backend/llm_commander.py)):** An asynchronous macro-strategist operating at ~**0.25 Hz** (every `3.8 s` or `1.1 s` after major flag/elimination events). It reads a compact JSON tactical snapshot, assigns roles (`STRIKER`, `INTERCEPTOR`, `GUARDIAN`, `SCAVENGER`), sets 2D arena waypoints, and adjusts reward shaping weights between rounds.
 
 ```mermaid
 flowchart LR
-    Env["CTFArenaEnv (25 Hz Physics, 3v3)"] -->|"obs (6 x 50 float32)"| Sys1["System 1: MultiHeadActorCritic (PPO)"]
+    Env["CTFArenaEnv (25 Hz Physics, 7v7 / NvN)"] -->|"obs (2N x 50 float32)"| Sys1["System 1: MultiHeadActorCritic (PPO)"]
     Sys1 -->|"actions MultiDiscrete(9,5,2,2)"| Env
     Env -->|"tactical snapshot (~0.25 Hz)"| Sys2["System 2: StrategicCommander (Utility or LLM)"]
     Sys2 -->|"roles, waypoints, aggression"| Env
@@ -26,8 +26,11 @@ flowchart LR
 
 | File | Purpose |
 | --- | --- |
-| [`backend/env.py`](../backend/env.py) | 25 Hz 3v3 physics arena (`CTFArenaEnv`), 50-dim ego-mirrored observations, AABB obstacle steering, projectile & flag rules, and dense/sparse reward shaping. |
-| [`backend/rl_agent.py`](../backend/rl_agent.py) | `MultiHeadActorCritic` neural network (`2×128`), `PPOEngine` CPU self-play trainer, GAE advantage calculation, clipped PPO updates, and `rookie_policy` snapshot. |
+| [`config/arena.json`](../config/arena.json) | Centralized JSON config for arena dimensions (`half_w`, `half_d`), `team_size` (default `7` for 7v7), and `score_to_win` (override via `AEGIS_ARENA_CONFIG`). |
+| [`config/timers.json`](../config/timers.json) | Centralized JSON config for round duration, bot respawn, flag auto-return, pad respawns, ability cooldowns/durations, and commander intervals (override via `AEGIS_TIMERS_CONFIG`). |
+| [`backend/config.py`](../backend/config.py) | Stdlib-only typed `ArenaConfig` and `TimerConfig` loaders with partial-override merging and bounds validation. |
+| [`backend/env.py`](../backend/env.py) | 25 Hz configurable NvN physics arena (`CTFArenaEnv`, `72 × 48` 7v7 default with `13` obstacles & `10` pads; `48 × 32` 3v3 compatible), 50-dim normalized ego-mirrored observations, AABB obstacle steering, projectile & flag rules, and dense/sparse reward shaping. |
+| [`backend/rl_agent.py`](../backend/rl_agent.py) | `MultiHeadActorCritic` neural network (default **`2×512`**, `587,283` params), `PPOEngine` CPU self-play trainer, GAE advantage calculation, clipped PPO updates, and `rookie_policy` snapshot. |
 | [`backend/llm_commander.py`](../backend/llm_commander.py) | `StrategicCommander`: instant built-in heuristic playbook (`_tactical_utility_brain`), pluggable Gemini / OpenAI / Ollama async clients, and `coach_between_rounds`. |
 | [`backend/server.py`](../backend/server.py) | FastAPI + WebSocket `MatchCoordinator` driving the live 25 Hz loop, non-blocking System-2 scheduling, `POST /api/train` CPU bursts, and human `Pilot B1` overrides. |
 | [`frontend/index.html`](../frontend/index.html) | HUD layout: scoreboard, speed/camera/training controls, squadron architecture selectors, comms feed, and bot telemetry inspector. |
@@ -49,15 +52,16 @@ flowchart LR
 
 ### Physical Constants & Arena Layout
 
-Defined in [`CTFArenaEnv`](../backend/env.py):
+Defined in [`CTFArenaEnv`](../backend/env.py) (with default dimensions loaded from [`config/arena.json`](../config/arena.json) and timers from [`config/timers.json`](../config/timers.json)):
 
-- **Dimensions:** `48 × 32` world units (`X ∈ [-24.0, +24.0]`, `Z ∈ [-16.0, +16.0]`, `Y` is vertical hop height).
+- **Default `7v7` Stadium (`config/arena.json`):** `72 × 48` world units (`X ∈ [-36.0, +36.0]`, `Z ∈ [-24.0, +24.0]`), `team_size = 7` (`14` bots: `B1–B7` vs `A1–A7`), bases at `(±30.0, 0.0)`, **`13` obstacles** (9 scaled core + 4 outer flank bunkers), and **`10` pads** (6 scaled core + 4 wing ammo depots).
+- **Baseline `3v3` Layout (`ArenaConfig(team_size=3, half_w=24.0, half_d=16.0)`):** `48 × 32` world units (`X ∈ [-24.0, +24.0]`, `Z ∈ [-16.0, +16.0]`, `Y` is vertical hop height).
 - **Tick Rate:** `DT = 1/25 s = 0.04 s` (**25 Hz** physics simulation; frontend interpolates/renders up to 60 FPS).
-- **Match Rules:** `ROUND_DURATION = 110.0 s`, `SCORE_TO_WIN = 3` captures, `AGENT_RADIUS = 0.75` units, `respawn_timer = 4.0 s`.
-- **Bases:** Cobalt (`blue`) at `(-20.0, 0.0)`, Amber (`amber`) at `(+20.0, 0.0)`.
-- **Roster (`agent_order`):** `["B1", "B2", "B3", "A1", "A2", "A3"]`.
+- **Match Rules:** `round_duration_sec = 110.0 s`, `score_to_win = 3` captures, `AGENT_RADIUS = 0.75` units, `bot_respawn_sec = 10.0 s`.
+- **Bases (3v3 baseline):** Cobalt (`blue`) at `(-20.0, 0.0)`, Amber (`amber`) at `(+20.0, 0.0)` (scales as `±round(half_w * 20/24, 1)`).
+- **Roster (`agent_order`):** `["B1".."Bn", "A1".."An"]`.
 
-#### Static Obstacles (9 Axis-Aligned Bounding Boxes)
+#### Static Obstacles (9 Baseline 3v3 AABBs; +4 Flank Bunkers when `half_w >= 32.0`)
 
 | ID | Center `(x, z)` | Size `(w × d × h)` | Role |
 | --- | --- | --- | --- |
@@ -69,7 +73,7 @@ Defined in [`CTFArenaEnv`](../backend/env.py):
 | `north_ridge` | `(0.0, -11.8)` | `5.6 × 1.5 × 2.0` | North flank ridge |
 | `south_ridge` | `(0.0, +11.8)` | `5.6 × 1.5 × 2.0` | South flank ridge |
 
-#### Arena Pickup Pads (6 Interactive Nodes)
+#### Arena Pickup Pads (6 Baseline 3v3 Nodes; +4 Wing Ammo Depots on `team_size >= 5` or `half_w >= 32.0`)
 
 | Pad IDs | Position `(x, z)` | Radius | Respawn | Effect |
 | --- | --- | --- | --- | --- |
@@ -104,18 +108,18 @@ To prevent bots from getting stuck pushing straight into a wall toward a distant
 
 ## 3. Input Space: 50-Dimensional Observation Vector (`OBS_DIM = 50`)
 
-Every tick, [`_build_obs`](../backend/env.py) constructs a normalized `float32` vector of shape `(50,)` per agent (batched to `(6, 50)` for inference):
+Every tick, [`_build_obs`](../backend/env.py) constructs a normalized `float32` vector of shape `(50,)` per agent (batched to `(2N, 50)` for inference; coordinates and distances divide by `half_w`, `half_d`, `half_w * 1.25`, and `half_w * 2.0`, shown below for the `48 × 32` 3v3 baseline):
 
 | Indices | Group | Dim | Exact Features & Normalization |
 | --- | --- | --- | --- |
 | `0–3` | Self kinematics | 4 | `(x / 24)·sign`, `(z / 16)·sign`, `(vx / 15)·sign`, `(vz / 15)·sign` |
-| `4–9` | Self vitals & timers | 6 | `hp / 100` (`0` if dead), `carrying_flag`, `fire_ready`, `dash_ready`, `boost_active`, `time_left / 110` |
+| `4–9` | Self vitals & timers | 6 | `hp / 100` (`0` if dead), `carrying_flag`, `fire_ready` (can fire on the **next** tick, `fire_cd <= DT`), `dash_ready` (same convention), `boost_active`, `time_left / 110` |
 | `10–13` | Assigned Role | 4 | One-hot `[STRIKER, INTERCEPTOR, GUARDIAN, SCAVENGER]` |
 | `14–17` | Steered Waypoint | 4 | `(sdx / sdist)·sign`, `(sdz / sdist)·sign`, `min(1.5, path_dist / 30)`, `aggression` |
 | `18–21` | Enemy Flag | 4 | `(ef_dx / 48)·sign`, `(ef_dz / 32)·sign`, `min(1.5, dist / 48)`, status (`1.0` at base, `0.5` dropped, `0.0` carried) |
 | `22–25` | Own Flag | 4 | `(of_dx / 48)·sign`, `(of_dz / 32)·sign`, `min(1.5, dist / 48)`, `1.0` if at base else `0.0` |
-| `26–30` | Nearest Alive Enemy #1 | 5 | `((en.x - x)/24)·sign`, `((en.z - z)/16)·sign`, `en.hp / 100`, `has_los`, `en.carrying_flag` |
-| `31–35` | Nearest Alive Enemy #2 | 5 | Same 5 features for 2nd nearest alive enemy (`0` padded if fewer alive) |
+| `26–30` | Enemy slot #1 (**visible-first**: in-range LOS enemies sorted before hidden ones, then by distance) | 5 | `((en.x - x)/24)·sign`, `((en.z - z)/16)·sign`, `en.hp / 100`, `has_los` (`dist <= 18 u` & clear LOS), `en.carrying_flag` |
+| `31–35` | Enemy slot #2 | 5 | Same 5 features for the 2nd enemy in visible-first order (`0` padded if fewer alive). In 7v7 this prevents two hidden close enemies from masking a third enemy that is actually in the line of fire. |
 | `36–38` | Projectile Danger Sensor | 3 | Nearest approaching enemy bolt within `9.0 u` (`(p - a)·v_p > 0`): `((p.x-x)/9)·sign`, `((p.z-z)/9)·sign`, `1.0` |
 | `39–46` | 8-Way Clearance Rays | 8 | Raycasts along 8 ego-mirrored compass angles up to `3.6 u`, normalized to `[0.0, 1.0]` |
 | `47–49` | Finite-Ammo Sensors | 3 | `ammo / 6` (`1.0` if unlimited), `has_ammo` (`0/1`), `nearest_enemy_low_ammo` (`1.0` if `ammo <= 1`) |
@@ -124,7 +128,7 @@ Every tick, [`_build_obs`](../backend/env.py) constructs a normalized `float32` 
 
 ## 4. Neural Network Geometry (`MultiHeadActorCritic`)
 
-Defined in [`MultiHeadActorCritic`](../backend/rl_agent.py), the policy uses a **dual-tower (unshared trunk) MLP** with `Tanh` activations and orthogonal weight initialization:
+Defined in [`MultiHeadActorCritic`](../backend/rl_agent.py), the policy uses a **dual-tower (unshared trunk) MLP** with `Tanh` activations and orthogonal weight initialization. The default hidden width is now **`hidden = 512`** (`2×512`, **`587,283` parameters / `2.24 MB`** float32); the diagram and layer-breakdown table below document the compact `2×128` (`48,531` params) baseline reference:
 
 ```mermaid
 flowchart TD
@@ -143,13 +147,13 @@ flowchart TD
 
 ### Design Choices & Initialization
 - **Separate Actor & Critic Backbones:** Unlike shared-backbone PPO networks, the Actor and Critic do not share weights. This avoids destructive interference between policy gradients and value-function regression scale changes, removing the need to carefully tune critic-loss gradients relative to actor-backbone features.
-- **`Tanh` Activations:** Classic clean-RL PPO choice for bounded continuous/normalized observations (`[-1.5, +1.5]`), preventing dead-ReLU collapse in small `128`-wide MLPs.
+- **`Tanh` Activations:** Classic clean-RL PPO choice for bounded continuous/normalized observations (`[-1.5, +1.5]`), preventing dead-ReLU collapse in `128`- to `512`-wide MLPs.
 - **Orthogonal Initialization (`_ortho_layer`):**
   - Hidden layers: `std = sqrt(2) ≈ 1.4142`, `bias = 0.0` (maintains activation variance across layers).
   - Critic output: `std = 1.0`, `bias = 0.0`.
   - All 4 Actor output heads: **`std = 0.01`**, `bias = 0.0`. Because initial logits stay near `0.0`, initial `Categorical` probabilities start nearly uniform (`~1/9`, `~1/5`, `~1/2`, `~1/2`), guaranteeing clean, unbiased early exploration.
 
-### Exact Layer Shapes, Parameter Counts & Memory Footprint
+### Exact Layer Shapes, Parameter Counts & Memory Footprint (`2×128` Baseline Reference)
 
 In standard `torch.float32` (`4 bytes` = `32 bits` per weight/bias):
 
@@ -172,15 +176,15 @@ Because the entire model fits in **~190 KB** (well inside L2 CPU cache), a 6-age
 
 ### Action Space: `MultiDiscrete([9, 5, 2, 2])`
 
-Rather than enumerating a flat `9 × 5 × 2 × 2 = 180`-way softmax, the Actor outputs four conditionally independent `Categorical` distributions sharing `actor_backbone(obs)`. Joint log-probability and joint entropy sum cleanly across the four heads:
+Rather than enumerating a flat `9 × 5 × 2 × 2 = 180`-way softmax, the Actor outputs four conditionally independent `Categorical` distributions sharing `actor_backbone(obs)`. Joint log-probability and entropy are **masked by active state** (`alive` for move/aim, `fire_ready` for fire with `0.05×` entropy weight, `dash_ready` for dash with `0.5×` entropy weight) so cooldown and dead ticks cannot dilute trigger gradients:
 
-$$\log \pi_\theta(a \mid s) = \sum_{i=0}^{3} \log \pi_{\theta,i}(a_i \mid s), \qquad H(\pi_\theta(\cdot \mid s)) = \sum_{i=0}^{3} H\big(\pi_{\theta,i}(\cdot \mid s)\big)$$
+$$\log \pi_\theta(a \mid s) = \sum_{i=0}^{3} m_i(s)\,\log \pi_{\theta,i}(a_i \mid s), \qquad H(\pi_\theta(\cdot \mid s)) = \sum_{i=0}^{3} w_i m_i(s)\,H\big(\pi_{\theta,i}(\cdot \mid s)\big)$$
 
 | Head | Choices | Mechanics in [`CTFArenaEnv.step`](../backend/env.py) |
 | --- | --- | --- |
 | **`move_head`** | `9` | `0` = idle; `1–8` = 8 ego-mirrored compass directions (`speed = 7.3 u/s`, `×0.88` carrying flag, `×1.38` boosted, exponential velocity blend `0.38`). |
-| **`aim_head`** | `5` | `0` = movement direction; `1` = lead nearest enemy; `2` = lead priority target (flag carrier first, else lowest `hp + 0.04·dist`); `3`/`4` = nearest lead `± 0.36 rad` peek offset. Predictive lead time is `min(0.45, dist / 23.0)`. |
-| **`fire_head`** | `2` | `0` = hold; `1` = fire pulse bolt (`23.0 u/s`, `34.0` dmg, `0.78 s` TTL, `0.50 s` cooldown; `0.25 s` dry-click penalty if `ammo == 0`). |
+| **`aim_head`** | `5` | `0` = movement direction; `1` = lead nearest **visible in-range (`<= 18 u`)** enemy (else movement dir); `2` = lead priority visible target (flag carrier first, else lowest `hp + 0.04·dist`); `3`/`4` = lead `± 0.36 rad` peek offset (only if peek ray is clear). Lead falls back to direct pos if blocked by cover. |
+| **`fire_head`** | `2` | `0` = hold; `1` = fire pulse bolt (`23.0 u/s`, `34.0` dmg, `0.78 s` TTL, `0.50 s` cooldown; `0.25 s` dry-click penalty if `ammo == 0`). **No firing rules:** every trigger pull with ammo physically fires; whether to shoot is learned entirely from reward (see *Trigger credit assignment* below). |
 | **`dash_head`** | `2` | `0` = normal; `1` = burst dash along movement direction (`16.5 u/s` for `0.22 s` with `0.92` damping, `vy = 2.8` hop, `3.0 s` cooldown). |
 
 ---
@@ -213,9 +217,10 @@ Rewards are computed per agent per tick in [`CTFArenaEnv.step`](../backend/env.p
 | **Flag Objectives** | Capture enemy flag (carrier / teammates / enemies) | `+10.0` / `+3.5` / `-4.0` | `flag_progress` (scorer/mates) |
 | **Combat** | Land bolt hit on enemy (`+1.0` bonus if target carries flag) | `+1.25` (+`1.0`) | `combat` (base hit) |
 | **Combat** | Eliminate enemy | `+2.2` | `combat` |
-| **Combat** | Fire shot with an enemy within `18 u` & clear LOS | `+0.10` | `combat` |
-| **Combat** | Waste shot (no LOS/range target): unlimited / `ammo>2` / `ammo<=2` | `-0.02` / `-0.24` / `-0.34` | — |
-| **Combat** | Attempt to fire with empty magazine (`ammo == 0`) | `-0.06` | — |
+| **Combat** | Fire shot with an enemy within `18 u`, clear LOS & muzzle clearance `>= 1.5 u` | `+0.35` | `combat` |
+| **Combat** | Waste shot (no LOS/range target): unlimited / `ammo>2` / `ammo<=2` | `-0.05` / `-0.55` / `-0.75` | — |
+| **Combat** | Bolt hits obstacle (`wall_spark` shooter penalty) | `-0.25` (`-0.05` unlimited) | — |
+| **Combat** | Attempt to fire with empty magazine (`ammo == 0`) | `-0.20` | — |
 | **Survival** | Reactive dash while enemy bolt is within `5.2 u` | `+0.22` | `survival` |
 | **Survival** | Take damage from enemy bolt | `-0.55` | `survival` |
 | **Survival** | Eliminated (`hp <= 0`) | `-2.2` | `survival` |
@@ -249,6 +254,18 @@ $$\mathcal{L}_{\text{CLIP}} = \mathbb{E}\Big[\max\big(-\tilde{A}_t r_t(\theta),\
 | Gradient Clipping | `max_norm = 0.5` | Global L2 norm clip across all parameters |
 | CPU Threading | `min(4, cpu_count)` | Prevents PyTorch thread contention during live ticks |
 
+### Trigger Credit Assignment (learned trigger discipline, no firing rules)
+
+Earlier versions used a hard-coded "muzzle safety" rule that blocked shots into nearby cover. That rule is **gone**: the environment never overrides the network's fire decision. Instead, trigger discipline is trained:
+
+1. **Decoupled fire-head objective.** [`MultiHeadActorCritic.evaluate_heads`](../backend/rl_agent.py) returns separate log-probs for the body (move + aim + dash) and the trigger (fire). The body is trained with standard clipped PPO on the GAE advantage. The fire head gets its **own** clipped PPO term with advantage
+   $$A^{\text{fire}}_t = w_{\text{gae}}\,\tilde{A}_t + c_{\text{trig}}\, r^{\text{trig}}_t, \qquad w_{\text{gae}} = 0.5,\; c_{\text{trig}} = 4.0$$
+   where $r^{\text{trig}}_t$ is the immediate shot outcome emitted by the env in `info["trigger_rewards"]`: `+0.35` for a shot at a visible in-range enemy, `-0.55`/`-0.75` for a blind shot, an extra `-0.25` if the aim ray is blocked by cover (the bolt will spark on a wall), `-0.20` for a dry click, and `0` when the trigger is not pulled. This removes ~60 ticks of movement/death noise from a decision whose consequence is known instantly. The total env reward is unchanged; this is only a credit-assignment channel.
+2. **Readiness masks fixed.** `fire_ready`/`dash_ready` mean "can act on the next tick". Before, the shot fired on the tick the cooldown expired was masked out of the loss, so the shots that actually happened often got no learning signal.
+3. **Skirmish drills.** `_assign_diverse_training_directives(env, skirmish_prob)` sends both teams into the central contact zone with probability `0.30–0.45` per directive refresh, multiplying the "have ammo + enemy in sight" examples (in normal self-play only ~0.1% of ticks had this).
+4. **Low trigger entropy** (`FIRE_ENTROPY_WEIGHT = 0.05`) so the exploration bonus does not hold blind-fire probability at a few percent. At 25 Hz even `P(fire | no target) = 0.05` means a blind shot almost every second.
+5. **Extended schedule** (`train_pure_rl.py`, a scratch training script): 16 bursts × 8 updates × 256 ticks × 14 agents, cosine LR `6e-4 → 1.5e-4`, entropy coefficient `0.012 → 0.004`.
+
 ---
 
 ## 6. Live Serving & System-2 Strategic Integration
@@ -261,13 +278,16 @@ In [`backend/server.py`](../backend/server.py), the server runs a `25 Hz` asynci
 
 ### System-2 Strategic Commander & Meta-Coach
 In `"hybrid"` mode, [`StrategicCommander`](../backend/llm_commander.py) runs asynchronously without blocking the `25 Hz` physics tick:
-- **Update Cadence:** Every **`>= 3.8 s`** normally, or **`>= 1.1 s`** after a `flag_taken`, `flag_dropped`, `flag_returned`, or `flag_captured` event.
+- **Update Cadence:** Every **`>= 3.8 s`** normally (`periodic_interval_sec`), or **`>= 1.1 s`** (`urgent_flag_interval_sec`) after a flag event (`flag_alert`: `flag_taken`, `flag_dropped`, `flag_returned`, `flag_captured`) or elimination (`pick_alert`).
+- **Tactical Snapshot:** [`build_tactical_snapshot`](../backend/env.py) reports live `hp`, `ammo`, `pos`, `carrying_flag`, and **`respawn_in`** for both allies and enemies so commanders can time plays around respawn lockouts.
 - **Pluggable Brains:** Uses an external LLM (**Google Gemini**, **OpenAI / compatible**, or **Ollama Cloud/Local**) if configured, automatically falling back to the built-in deterministic **`_tactical_utility_brain`** on errors or when no key is set.
-- **Four Tactical Playbooks (`_tactical_utility_brain`):**
-  1. *Standoff Protocol:* If both flags are out, shelters our carrier near base cover (`GUARDIAN`) and sends two `INTERCEPTOR`s to hunt the enemy carrier.
-  2. *Escort Sprint:* If we hold the enemy flag and ours is safe at base, sprints carrier home while two teammates screen pursuers.
-  3. *Emergency Recovery:* If our flag is stolen/dropped while we hold nothing, two bots collapse/cut off the enemy carrier while the third counter-pulls the enemy flag to force a standoff.
-  4. *Neutral Offensive Push:* Alternates North/South flanks, routes low-ammo (`<= 1`) bots to Mid Ammo Depots (`SCAVENGER`), sends damaged (`hp < 48`) bots to Repair pads, grabs Boost pads before diving, and triggers an *Ammo Advantage Blitz* if enemy ammo drops low.
+- **Tactical Playbooks (`_tactical_utility_brain`):**
+  1. *Standoff Protocol:* If both flags are out, shelters our carrier near base cover (`GUARDIAN`) and assigns the closest **live** teammates (`INTERCEPTOR`) to hunt the enemy carrier.
+  2. *Escort Sprint:* If we hold the enemy flag and ours is safe at base, sprints carrier home while the closest **live** teammates screen pursuers and hold the capture approach.
+  3. *Emergency Recovery:* If our flag is stolen/dropped while we hold nothing, two live bots collapse/cut off the enemy carrier; a third counter-pulls the enemy flag only when at full strength (`3` alive).
+  4. *Power-Play Blitz (`4A`):* When holding a man advantage (`3v2`, `3v1`, `2v1`) with an enemy out `>= 3.5 s` (or `man_diff >= 2`), dives the enemy flag immediately without stalling into a whole-squad ammo reload.
+  5. *Shorthanded Defense (`4B`):* When outmanned (`1v3`, `2v3`) with an ally down `>= 3.0 s`, anchors home base (`GUARDIAN`) and avoids solo dives until teammates respawn.
+  6. *Even-Strength Push & Staggered Ammo (`4C`):* Alternates North/South flanks, computes ammo advantage over live bots only, caps resupply at `2` `SCAVENGER`s while splitting ready depots (never double-claiming one depot), and keeps the lead striker pushing if it still has `>= 1` cell.
 - **Between-Round Meta-Coach (`coach_between_rounds`):** After each live round ends, inspects captures, kills, and deaths to adjust `reward_focus` (`survival` up to `1.45`, `flag_progress` up to `1.5`, `combat` up to `1.4`) for subsequent rounds and training bursts.
 
 ---

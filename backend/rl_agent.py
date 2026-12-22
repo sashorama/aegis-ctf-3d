@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
+from .config import ArenaConfig, TimerConfig
 from .env import CTFArenaEnv, Directive, OBS_DIM, ROLES
 
 # Keep CPU threading nimble so live WebSocket ticks stay rock-solid
@@ -35,8 +36,10 @@ class MultiHeadActorCritic(nn.Module):
     """Compact MLP Actor-Critic for MultiDiscrete([9, 5, 2, 2]) tactical actions."""
 
     ACTION_DIMS = (9, 5, 2, 2)
+    # Small entropy bonus on the trigger so exploration noise does not keep blind-fire alive
+    FIRE_ENTROPY_WEIGHT = 0.05
 
-    def __init__(self, obs_dim: int = OBS_DIM, hidden: int = 128) -> None:
+    def __init__(self, obs_dim: int = OBS_DIM, hidden: int = 512) -> None:
         super().__init__()
         self.critic = nn.Sequential(
             _ortho_layer(nn.Linear(obs_dim, hidden)),
@@ -83,18 +86,57 @@ class MultiHeadActorCritic(nn.Module):
                 sampled = [d.sample() for d in dists]
             actions = torch.stack(sampled, dim=-1)
 
-        log_prob = sum(dists[i].log_prob(actions[:, i]) for i in range(4))
-        entropy = sum(dists[i].entropy() for i in range(4))
+        alive_mask = (obs[:, 4] > 0.0).float()
+        fire_ready_mask = (obs[:, 6] > 0.5).float()
+        dash_ready_mask = (obs[:, 7] > 0.5).float()
+
+        log_prob = (
+            alive_mask * (dists[0].log_prob(actions[:, 0]) + dists[1].log_prob(actions[:, 1]))
+            + fire_ready_mask * dists[2].log_prob(actions[:, 2])
+            + dash_ready_mask * dists[3].log_prob(actions[:, 3])
+        )
+        entropy = (
+            alive_mask * (dists[0].entropy() + dists[1].entropy())
+            + fire_ready_mask * (self.FIRE_ENTROPY_WEIGHT * dists[2].entropy())
+            + dash_ready_mask * (0.5 * dists[3].entropy())
+        )
         probs_list = [d.probs for d in dists]
         return actions, log_prob, entropy, value, probs_list
+
+    def evaluate_heads(
+        self, obs: torch.Tensor, actions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (move+aim+dash log-prob, fire log-prob, entropy, value) for decoupled credit assignment."""
+        logits_list, value = self.forward_heads(obs)
+        dists = [Categorical(logits=l) for l in logits_list]
+        alive_mask = (obs[:, 4] > 0.0).float()
+        fire_ready_mask = (obs[:, 6] > 0.5).float()
+        dash_ready_mask = (obs[:, 7] > 0.5).float()
+        body_logp = (
+            alive_mask * (dists[0].log_prob(actions[:, 0]) + dists[1].log_prob(actions[:, 1]))
+            + dash_ready_mask * dists[3].log_prob(actions[:, 3])
+        )
+        fire_logp = fire_ready_mask * dists[2].log_prob(actions[:, 2])
+        entropy = (
+            alive_mask * (dists[0].entropy() + dists[1].entropy())
+            + fire_ready_mask * (self.FIRE_ENTROPY_WEIGHT * dists[2].entropy())
+            + dash_ready_mask * (0.5 * dists[3].entropy())
+        )
+        return body_logp, fire_logp, entropy, value
 
 
 class PPOEngine:
     """Manages trained & rookie policies plus fast CPU self-play PPO training bursts."""
 
-    def __init__(self, checkpoint_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        checkpoint_path: Optional[str] = None,
+        timers: Optional[TimerConfig] = None,
+        arena: Optional[ArenaConfig] = None,
+        hidden: int = 512,
+    ) -> None:
         self.device = torch.device("cpu")
-        self.policy = MultiHeadActorCritic().to(self.device)
+        self.policy = MultiHeadActorCritic(obs_dim=OBS_DIM, hidden=hidden).to(self.device)
         # Keep an untrained rookie snapshot for side-by-side comparison in 3D
         self.rookie_policy = copy.deepcopy(self.policy).to(self.device)
         self.rookie_policy.eval()
@@ -106,7 +148,7 @@ class PPOEngine:
         self.updates_count: int = 0
         self.training_history: List[Dict] = []
 
-        self._train_env = CTFArenaEnv(seed=42)
+        self._train_env = CTFArenaEnv(seed=42, timers=timers, arena=arena)
         self._rng = random.Random(42)
 
         if checkpoint_path and os.path.exists(checkpoint_path):
@@ -126,7 +168,7 @@ class PPOEngine:
         agent_modes: Dict[str, str],
         deterministic: bool = False,
     ) -> Tuple[Dict[str, Tuple[int, int, int, int]], Dict[str, Dict[str, float]]]:
-        """Compute System-1 actions and telemetry probabilities for all 6 agents."""
+        """Compute System-1 actions and telemetry probabilities for all agents."""
         aids = list(obs_dict.keys())
         obs_arr = np.stack([obs_dict[aid] for aid in aids], axis=0)
         obs_t = torch.from_numpy(obs_arr).to(self.device)
@@ -164,8 +206,33 @@ class PPOEngine:
 
         return actions_out, telemetry_out
 
-    def _assign_diverse_training_directives(self, env: CTFArenaEnv) -> None:
-        """Sample realistic Commander directives during self-play so RL learns obedience."""
+    def _assign_diverse_training_directives(self, env: CTFArenaEnv, skirmish_prob: float = 0.0) -> None:
+        """Sample realistic Commander directives during self-play so RL learns obedience.
+
+        With probability ``skirmish_prob`` both teams are drilled into the central
+        contact zone instead, which multiplies the number of line-of-sight
+        engagements the trigger (fire head) can learn from.
+        """
+        flank_z = env.half_d * 0.88
+        mid_z = env.half_d * 0.5
+        repair_x = env.half_w * 0.3
+        if skirmish_prob > 0.0 and self._rng.random() < skirmish_prob:
+            for team, prefix in (("blue", "B"), ("amber", "A")):
+                directives = {}
+                for slot in range(env.team_size):
+                    aid = f"{prefix}{slot + 1}"
+                    wp = (
+                        self._rng.uniform(-env.half_w * 0.3, env.half_w * 0.3),
+                        self._rng.uniform(-env.half_d * 0.75, env.half_d * 0.75),
+                    )
+                    directives[aid] = {
+                        "role": self._rng.choice(["STRIKER", "INTERCEPTOR", "SCAVENGER"]),
+                        "waypoint": wp,
+                        "aggression": self._rng.uniform(0.6, 1.0),
+                        "thought": "Skirmish drill",
+                    }
+                env.apply_directives(team, directives)
+            return
         for team, prefix in (("blue", "B"), ("amber", "A")):
             enemy_team = "amber" if team == "blue" else "blue"
             ef = env.flags[enemy_team]
@@ -175,13 +242,13 @@ class PPOEngine:
             # Build rich tactical waypoints mimicking LLM Commander strategies
             candidates = [
                 ("STRIKER", (ef.x, ef.z), 0.85),
-                ("STRIKER", (0.0, -14.0 if self._rng.random() < 0.5 else 14.0), 0.8),
-                ("INTERCEPTOR", (of.x if not of.at_base else 0.0, of.z if not of.at_base else self._rng.uniform(-8.0, 8.0)), 0.9),
-                ("GUARDIAN", (own_bx * 0.82, self._rng.uniform(-4.5, 4.5)), 0.45),
-                ("SCAVENGER", (-7.2 if team == "blue" else 7.2, 0.0), 0.65),
+                ("STRIKER", (0.0, -flank_z if self._rng.random() < 0.5 else flank_z), 0.8),
+                ("INTERCEPTOR", (of.x if not of.at_base else 0.0, of.z if not of.at_base else self._rng.uniform(-mid_z, mid_z)), 0.9),
+                ("GUARDIAN", (own_bx * 0.82, self._rng.uniform(-env.half_d * 0.28, env.half_d * 0.28)), 0.45),
+                ("SCAVENGER", (-repair_x if team == "blue" else repair_x, 0.0), 0.65),
             ]
             directives = {}
-            for slot in range(3):
+            for slot in range(env.team_size):
                 aid = f"{prefix}{slot + 1}"
                 role, wp, aggr = self._rng.choice(candidates)
                 directives[aid] = {
@@ -203,8 +270,20 @@ class PPOEngine:
         vf_coef: float = 0.5,
         epochs: int = 4,
         minibatch_size: int = 384,
+        trigger_coef: float = 4.0,
+        fire_gae_weight: float = 0.5,
+        skirmish_prob: float = 0.35,
     ) -> Dict:
-        """Run a high-speed CPU PPO self-play training burst and return metrics."""
+        """Run a high-speed CPU PPO self-play training burst and return metrics.
+
+        Trigger discipline is learned, not hard-coded. The fire head gets its own
+        PPO objective whose advantage is the (down-weighted) GAE advantage plus
+        ``trigger_coef`` times the immediate shot-outcome reward from the env
+        (valid shot at a visible enemy = positive; blind / wall-bound / empty-click
+        shot = negative; no trigger pull = 0). This removes the 60-tick GAE noise
+        from the 1-tick trigger decision so the network can learn
+        "fire only when an enemy is in sight" from very few examples.
+        """
         t_start = time.perf_counter()
         env = self._train_env
         aids = env.agent_order
@@ -214,31 +293,42 @@ class PPOEngine:
         recent_rewards: List[float] = []
         captures_in_burst = 0
         eliminations_in_burst = 0
+        shots_in_burst = 0
+        wall_sparks_in_burst = 0
+        hits_in_burst = 0
+        trig_los_p: List[float] = []
+        trig_nolos_p: List[float] = []
 
         for _ in range(num_updates):
             buf_obs = np.zeros((horizon, n_agents, OBS_DIM), dtype=np.float32)
             buf_act = np.zeros((horizon, n_agents, 4), dtype=np.int64)
-            buf_logp = np.zeros((horizon, n_agents), dtype=np.float32)
+            buf_logp_body = np.zeros((horizon, n_agents), dtype=np.float32)
+            buf_logp_fire = np.zeros((horizon, n_agents), dtype=np.float32)
             buf_rew = np.zeros((horizon, n_agents), dtype=np.float32)
+            buf_trig = np.zeros((horizon, n_agents), dtype=np.float32)
+            buf_pfire = np.zeros((horizon, n_agents), dtype=np.float32)
             buf_done = np.zeros((horizon, n_agents), dtype=np.float32)
             buf_val = np.zeros((horizon, n_agents), dtype=np.float32)
 
             self.policy.eval()
             for step_i in range(horizon):
                 if step_i % 192 == 0:
-                    self._assign_diverse_training_directives(env)
+                    self._assign_diverse_training_directives(env, skirmish_prob)
 
                 obs_arr = np.stack([obs_dict[a] for a in aids], axis=0)
                 buf_obs[step_i] = obs_arr
 
                 with torch.no_grad():
                     obs_t = torch.from_numpy(obs_arr)
-                    act_t, logp_t, _, val_t, _ = self.policy.get_action_and_value(obs_t)
+                    act_t, _, _, val_t, probs_t = self.policy.get_action_and_value(obs_t)
+                    body_lp, fire_lp, _, _ = self.policy.evaluate_heads(obs_t, act_t)
 
                 act_np = act_t.numpy()
                 buf_act[step_i] = act_np
-                buf_logp[step_i] = logp_t.numpy()
+                buf_logp_body[step_i] = body_lp.numpy()
+                buf_logp_fire[step_i] = fire_lp.numpy()
                 buf_val[step_i] = val_t.numpy()
+                buf_pfire[step_i] = probs_t[2][:, 1].numpy()
 
                 action_map = {
                     aids[i]: (
@@ -250,22 +340,39 @@ class PPOEngine:
                     for i in range(n_agents)
                 }
 
+                shots_before = sum(a.shots_fired for a in env.agents.values())
                 obs_dict, rew_dict, round_done, info = env.step(action_map)
+                shots_in_burst += max(0, sum(a.shots_fired for a in env.agents.values()) - shots_before)
+                trig = info.get("trigger_rewards", {})
                 for ev in info.get("events", ()):
-                    if ev["type"] == "flag_captured":
+                    et = ev["type"]
+                    if et == "flag_captured":
                         captures_in_burst += 1
-                    elif ev["type"] == "elimination":
+                    elif et == "elimination":
                         eliminations_in_burst += 1
+                    elif et == "wall_spark":
+                        wall_sparks_in_burst += 1
+                    elif et == "hit":
+                        hits_in_burst += 1
 
                 for i, aid in enumerate(aids):
                     buf_rew[step_i, i] = rew_dict[aid]
+                    buf_trig[step_i, i] = trig.get(aid, 0.0)
                     buf_done[step_i, i] = 1.0 if round_done else 0.0
 
                 if round_done:
                     obs_dict = env.reset_round()
-                    self._assign_diverse_training_directives(env)
+                    self._assign_diverse_training_directives(env, skirmish_prob)
 
-            # Bootstrap GAE advantages across all 6 self-play agents
+            # Trigger-discipline telemetry: P(fire) when it could fire (ready + ammo + alive)
+            o = buf_obs.reshape(-1, OBS_DIM)
+            pf = buf_pfire.reshape(-1)
+            can_fire = (o[:, 4] > 0.0) & (o[:, 6] > 0.5) & (o[:, 48] > 0.5)
+            los = (o[:, 29] > 0.5) | (o[:, 34] > 0.5)
+            trig_los_p.extend(pf[can_fire & los].tolist())
+            trig_nolos_p.extend(pf[can_fire & ~los].tolist())
+
+            # Bootstrap GAE advantages across all self-play agents
             with torch.no_grad():
                 next_obs_arr = np.stack([obs_dict[a] for a in aids], axis=0)
                 _, next_val_t = self.policy.forward_heads(torch.from_numpy(next_obs_arr))
@@ -284,9 +391,11 @@ class PPOEngine:
             # Flatten (horizon * n_agents)
             b_obs = torch.from_numpy(buf_obs.reshape(-1, OBS_DIM))
             b_act = torch.from_numpy(buf_act.reshape(-1, 4))
-            b_logp = torch.from_numpy(buf_logp.reshape(-1))
+            b_logp_body = torch.from_numpy(buf_logp_body.reshape(-1))
+            b_logp_fire = torch.from_numpy(buf_logp_fire.reshape(-1))
             b_adv = torch.from_numpy(buf_adv.reshape(-1))
             b_ret = torch.from_numpy(buf_ret.reshape(-1))
+            b_trig = torch.from_numpy(buf_trig.reshape(-1))
 
             batch_size = b_obs.shape[0]
             self.policy.train()
@@ -296,22 +405,43 @@ class PPOEngine:
                 np.random.shuffle(indices)
                 for start in range(0, batch_size, minibatch_size):
                     mb_idx = indices[start : start + minibatch_size]
-                    _, new_logp, entropy, new_val, _ = self.policy.get_action_and_value(
-                        b_obs[mb_idx], b_act[mb_idx]
-                    )
-                    logratio = new_logp - b_logp[mb_idx]
-                    ratio = logratio.exp()
+                    mb_obs = b_obs[mb_idx]
+                    mb_alive = (mb_obs[:, 4] > 0.0).float()
+                    mb_fire_ok = mb_alive * (mb_obs[:, 6] > 0.5).float()
+                    alive_count = mb_alive.sum()
+                    alive_denom = alive_count.clamp(min=1.0)
+                    fire_denom = mb_fire_ok.sum().clamp(min=1.0)
+
+                    body_lp, fire_lp, entropy, new_val = self.policy.evaluate_heads(mb_obs, b_act[mb_idx])
 
                     mb_adv = b_adv[mb_idx]
-                    mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                    if alive_count > 1:
+                        adv_mean = (mb_adv * mb_alive).sum() / alive_denom
+                        adv_var = (((mb_adv - adv_mean) ** 2) * mb_alive).sum() / alive_denom
+                        mb_adv = (mb_adv - adv_mean) / (adv_var.sqrt() + 1e-8)
+                    else:
+                        mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
 
-                    pg_loss1 = -mb_adv * ratio
-                    pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-                    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+                    # Body (move + aim + dash): standard clipped PPO on GAE advantage
+                    ratio_b = (body_lp - b_logp_body[mb_idx]).exp()
+                    pg_b = torch.max(
+                        -mb_adv * ratio_b,
+                        -mb_adv * torch.clamp(ratio_b, 1.0 - clip_coef, 1.0 + clip_coef),
+                    )
+                    pg_body = (pg_b * mb_alive).sum() / alive_denom
+
+                    # Trigger: clipped PPO on decoupled advantage (GAE + immediate shot outcome)
+                    fire_adv = fire_gae_weight * mb_adv + trigger_coef * b_trig[mb_idx]
+                    ratio_f = (fire_lp - b_logp_fire[mb_idx]).exp()
+                    pg_f = torch.max(
+                        -fire_adv * ratio_f,
+                        -fire_adv * torch.clamp(ratio_f, 1.0 - clip_coef, 1.0 + clip_coef),
+                    )
+                    pg_fire = (pg_f * mb_fire_ok).sum() / fire_denom
 
                     v_loss = 0.5 * ((new_val - b_ret[mb_idx]) ** 2).mean()
-                    ent_loss = entropy.mean()
-                    loss = pg_loss - ent_coef * ent_loss + vf_coef * v_loss
+                    ent_loss = (entropy * mb_alive).sum() / alive_denom
+                    loss = pg_body + pg_fire - ent_coef * ent_loss + vf_coef * v_loss
 
                     self.optimizer.zero_grad()
                     loss.backward()
@@ -344,6 +474,13 @@ class PPOEngine:
             "mean_reward_100t": round(float(np.mean(recent_rewards)), 2) if recent_rewards else 0.0,
             "captures_in_burst": captures_in_burst,
             "eliminations_in_burst": eliminations_in_burst,
+            "shots_in_burst": shots_in_burst,
+            "wall_sparks_in_burst": wall_sparks_in_burst,
+            "hits_in_burst": hits_in_burst,
+            "p_fire_los": round(float(np.mean(trig_los_p)), 4) if trig_los_p else None,
+            "p_fire_nolos": round(float(np.mean(trig_nolos_p)), 4) if trig_nolos_p else None,
+            "n_los_samples": len(trig_los_p),
+            "n_nolos_samples": len(trig_nolos_p),
             "steps_per_sec": round((num_updates * horizon * n_agents) / elapsed),
             "elapsed_sec": round(elapsed, 2),
             "history": self.training_history[-40:],
@@ -372,5 +509,5 @@ class PPOEngine:
             self.updates_count = int(ckpt.get("updates", 0))
             self.training_history = list(ckpt.get("history", []))
         except RuntimeError:
-            # Observation vector expanded (e.g. finite-ammo sensors) — start fresh weights
+            # Observation vector or hidden width changed — start fresh weights
             self.reset_to_rookie()

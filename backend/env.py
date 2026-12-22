@@ -14,6 +14,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .config import ArenaConfig, TimerConfig, load_arena_config, load_timer_config
+
 OBS_DIM = 50
 ROLES = ("STRIKER", "INTERCEPTOR", "GUARDIAN", "SCAVENGER")
 ROLE_TO_IDX = {r: i for i, r in enumerate(ROLES)}
@@ -155,25 +157,44 @@ class CTFArenaEnv:
     ROUND_DURATION = 110.0
     SCORE_TO_WIN = 3
     AGENT_RADIUS = 0.75
+    BLASTER_RANGE = 18.0
 
-    def __init__(self, seed: Optional[int] = None, ammo_mode: str = "depots") -> None:
+    def __init__(
+        self,
+        seed: Optional[int] = None,
+        ammo_mode: str = "depots",
+        timers: Optional[TimerConfig] = None,
+        arena: Optional[ArenaConfig] = None,
+    ) -> None:
         self.rng = random.Random(seed)
         self.ammo_mode = ammo_mode  # "depots" | "strict" | "unlimited"
+        self.timers: TimerConfig = timers if timers is not None else load_timer_config()
+        self.arena: ArenaConfig = arena if arena is not None else load_arena_config()
+        self.team_size: int = self.arena.team_size
+        self.half_w: float = self.arena.half_w
+        self.half_d: float = self.arena.half_d
+        self.score_to_win: int = self.arena.score_to_win
+        self.round_duration: float = self.timers.round_duration_sec
+
         self.obstacles: List[Obstacle] = self._build_obstacles()
         self.pads: List[ArenaPad] = self._build_pads()
+        base_x = round(self.half_w * (20.0 / 24.0), 1)
         self.base_positions: Dict[str, Tuple[float, float]] = {
-            "blue": (-20.0, 0.0),
-            "amber": (20.0, 0.0),
+            "blue": (-base_x, 0.0),
+            "amber": (base_x, 0.0),
         }
         self.agents: Dict[str, AgentState] = {}
-        self.agent_order: List[str] = ["B1", "B2", "B3", "A1", "A2", "A3"]
+        self.agent_order: List[str] = (
+            [f"B{i + 1}" for i in range(self.team_size)]
+            + [f"A{i + 1}" for i in range(self.team_size)]
+        )
         self.flags: Dict[str, FlagState] = {}
         self.projectiles: List[Projectile] = []
         self.events: List[Dict] = []
         self._proj_seq = 1
 
         self.round_number = 1
-        self.time_left = self.ROUND_DURATION
+        self.time_left = self.round_duration
         self.scores: Dict[str, int] = {"blue": 0, "amber": 0}
         self.total_wins: Dict[str, int] = {"blue": 0, "amber": 0}
         self.tick_count = 0
@@ -187,32 +208,79 @@ class CTFArenaEnv:
         self.reset_round(reset_match=True)
 
     def _build_obstacles(self) -> List[Obstacle]:
-        return [
-            Obstacle("center_monolith", 0.0, 0.0, 3.0, 5.4, 3.4, "monolith"),
-            Obstacle("blue_shield", -13.5, 0.0, 1.8, 5.2, 2.5, "shield_wall"),
-            Obstacle("amber_shield", 13.5, 0.0, 1.8, 5.2, 2.5, "shield_wall"),
-            Obstacle("nw_pillar", -6.8, -7.0, 3.2, 2.2, 2.4, "pillar"),
-            Obstacle("ne_pillar", 6.8, -7.0, 3.2, 2.2, 2.4, "pillar"),
-            Obstacle("sw_pillar", -6.8, 7.0, 3.2, 2.2, 2.4, "pillar"),
-            Obstacle("se_pillar", 6.8, 7.0, 3.2, 2.2, 2.4, "pillar"),
-            Obstacle("north_ridge", 0.0, -11.8, 5.6, 1.5, 2.0, "ridge"),
-            Obstacle("south_ridge", 0.0, 11.8, 5.6, 1.5, 2.0, "ridge"),
+        sx = self.half_w / 24.0
+        sz = self.half_d / 16.0
+        sw = 1.0 + 0.5 * (sx - 1.0)
+        sd = 1.0 + 0.5 * (sz - 1.0)
+        obs = [
+            Obstacle("center_monolith", 0.0, 0.0, round(3.0 * sw, 2), round(5.4 * sd, 2), 3.4, "monolith"),
+            Obstacle("blue_shield", round(-13.5 * sx, 2), 0.0, round(1.8 * sw, 2), round(5.2 * sd, 2), 2.5, "shield_wall"),
+            Obstacle("amber_shield", round(13.5 * sx, 2), 0.0, round(1.8 * sw, 2), round(5.2 * sd, 2), 2.5, "shield_wall"),
+            Obstacle("nw_pillar", round(-6.8 * sx, 2), round(-7.0 * sz, 2), round(3.2 * sw, 2), round(2.2 * sd, 2), 2.4, "pillar"),
+            Obstacle("ne_pillar", round(6.8 * sx, 2), round(-7.0 * sz, 2), round(3.2 * sw, 2), round(2.2 * sd, 2), 2.4, "pillar"),
+            Obstacle("sw_pillar", round(-6.8 * sx, 2), round(7.0 * sz, 2), round(3.2 * sw, 2), round(2.2 * sd, 2), 2.4, "pillar"),
+            Obstacle("se_pillar", round(6.8 * sx, 2), round(7.0 * sz, 2), round(3.2 * sw, 2), round(2.2 * sd, 2), 2.4, "pillar"),
+            Obstacle("north_ridge", 0.0, round(-11.8 * sz, 2), round(5.6 * sw, 2), round(1.5 * sd, 2), 2.0, "ridge"),
+            Obstacle("south_ridge", 0.0, round(11.8 * sz, 2), round(5.6 * sw, 2), round(1.5 * sd, 2), 2.0, "ridge"),
         ]
+        if self.half_w >= 32.0:
+            bx = round(21.0 * (self.half_w / 36.0), 1)
+            bz = round(13.5 * (self.half_d / 24.0), 1)
+            obs.extend(
+                [
+                    Obstacle("far_nw_bunker", -bx, -bz, 3.4, 2.4, 2.3, "bunker"),
+                    Obstacle("far_ne_bunker", bx, -bz, 3.4, 2.4, 2.3, "bunker"),
+                    Obstacle("far_sw_bunker", -bx, bz, 3.4, 2.4, 2.3, "bunker"),
+                    Obstacle("far_se_bunker", bx, bz, 3.4, 2.4, 2.3, "bunker"),
+                ]
+            )
+        return obs
 
     def _build_pads(self) -> List[ArenaPad]:
-        return [
-            ArenaPad("boost_north", 0.0, -14.2, 1.55, "boost", respawn_time=7.0),
-            ArenaPad("boost_south", 0.0, 14.2, 1.55, "boost", respawn_time=7.0),
-            ArenaPad("repair_west", -7.2, 0.0, 1.45, "repair", respawn_time=9.0),
-            ArenaPad("repair_east", 7.2, 0.0, 1.45, "repair", respawn_time=9.0),
-            ArenaPad("ammo_north", 0.0, -6.4, 1.45, "ammo", respawn_time=10.0),
-            ArenaPad("ammo_south", 0.0, 6.4, 1.45, "ammo", respawn_time=10.0),
+        pt = self.timers.pads
+        sx = self.half_w / 24.0
+        sz = self.half_d / 16.0
+        pads = [
+            ArenaPad("boost_north", 0.0, round(-14.2 * sz, 1), 1.55, "boost", respawn_time=pt.boost_respawn_sec),
+            ArenaPad("boost_south", 0.0, round(14.2 * sz, 1), 1.55, "boost", respawn_time=pt.boost_respawn_sec),
+            ArenaPad("repair_west", round(-7.2 * sx, 1), 0.0, 1.45, "repair", respawn_time=pt.repair_respawn_sec),
+            ArenaPad("repair_east", round(7.2 * sx, 1), 0.0, 1.45, "repair", respawn_time=pt.repair_respawn_sec),
+            ArenaPad("ammo_north", 0.0, round(-6.4 * sz, 1), 1.45, "ammo", respawn_time=pt.ammo_respawn_sec),
+            ArenaPad("ammo_south", 0.0, round(6.4 * sz, 1), 1.45, "ammo", respawn_time=pt.ammo_respawn_sec),
         ]
+        if self.team_size >= 5 or self.half_w >= 32.0:
+            ax = round(15.5 * (self.half_w / 36.0), 1)
+            az = round(16.0 * (self.half_d / 24.0), 1)
+            pads.extend(
+                [
+                    ArenaPad("ammo_nw", -ax, -az, 1.55, "ammo", respawn_time=pt.ammo_respawn_sec),
+                    ArenaPad("ammo_ne", ax, -az, 1.55, "ammo", respawn_time=pt.ammo_respawn_sec),
+                    ArenaPad("ammo_sw", -ax, az, 1.55, "ammo", respawn_time=pt.ammo_respawn_sec),
+                    ArenaPad("ammo_se", ax, az, 1.55, "ammo", respawn_time=pt.ammo_respawn_sec),
+                ]
+            )
+        return pads
 
     def _spawn_coords(self, team: str, slot: int) -> Tuple[float, float, float]:
         bx, bz = self.base_positions[team]
-        offsets = [(-1.8, -3.2), (-2.4, 0.0), (-1.8, 3.2)]
-        ox, oz = offsets[slot % 3]
+        if self.team_size <= 3:
+            offsets = [(-1.8, -3.2), (-2.4, 0.0), (-1.8, 3.2)]
+            ox, oz = offsets[slot % 3]
+        else:
+            front_count = math.ceil(self.team_size / 2)
+            if slot < front_count:
+                row_count = front_count
+                row_idx = slot
+                ox = -1.6
+            else:
+                row_count = self.team_size - front_count
+                row_idx = slot - front_count
+                ox = -3.6
+            span = min(self.half_d - 3.5, row_count * 2.1)
+            if row_count == 1:
+                oz = 0.0
+            else:
+                oz = -span + (2.0 * span) * (row_idx / (row_count - 1))
         if team == "blue":
             return bx - ox, bz + oz, 0.0
         return bx + ox, bz + oz, math.pi
@@ -222,7 +290,7 @@ class CTFArenaEnv:
             self.round_number = 1
             self.total_wins = {"blue": 0, "amber": 0}
         self.scores = {"blue": 0, "amber": 0}
-        self.time_left = self.ROUND_DURATION
+        self.time_left = self.round_duration
         self.projectiles.clear()
         self.events.clear()
         self.tick_count = 0
@@ -230,26 +298,39 @@ class CTFArenaEnv:
         for pad in self.pads:
             pad.cooldown = 0.0
 
+        bbx, bbz = self.base_positions["blue"]
+        abx, abz = self.base_positions["amber"]
         self.flags = {
-            "blue": FlagState("blue", -20.0, 0.0, -20.0, 0.0, None, True, 0.0),
-            "amber": FlagState("amber", 20.0, 0.0, 20.0, 0.0, None, True, 0.0),
+            "blue": FlagState("blue", bbx, bbz, bbx, bbz, None, True, 0.0),
+            "amber": FlagState("amber", abx, abz, abx, abz, None, True, 0.0),
         }
 
-        default_roles = ["STRIKER", "INTERCEPTOR", "GUARDIAN"]
+        default_roles = [
+            "STRIKER",
+            "INTERCEPTOR",
+            "GUARDIAN",
+            "STRIKER",
+            "INTERCEPTOR",
+            "SCAVENGER",
+            "GUARDIAN",
+        ]
         self.agents = {}
         for team, prefix in (("blue", "B"), ("amber", "A")):
             enemy_base = self.base_positions["amber" if team == "blue" else "blue"]
             own_base = self.base_positions[team]
-            for slot in range(3):
+            for slot in range(self.team_size):
                 aid = f"{prefix}{slot + 1}"
                 sx, sz, aim = self._spawn_coords(team, slot)
-                role = default_roles[slot]
+                role = default_roles[slot % len(default_roles)]
+                flank_sign = -1.0 if slot % 2 == 0 else 1.0
                 if role == "STRIKER":
-                    wp = (enemy_base[0] * 0.7, -8.5 if slot == 0 else 8.5)
+                    wp = (enemy_base[0] * 0.7, flank_sign * self.half_d * 0.53)
                 elif role == "INTERCEPTOR":
-                    wp = (0.0, 3.5 if team == "blue" else -3.5)
+                    wp = (0.0, flank_sign * self.half_d * 0.22 * (1.0 if team == "blue" else -1.0))
+                elif role == "SCAVENGER":
+                    wp = (own_base[0] * 0.36, 0.0)
                 else:
-                    wp = (own_base[0] * 0.82, 0.0)
+                    wp = (own_base[0] * 0.82, 0.0 if slot == 2 else flank_sign * 3.0)
                 self.agents[aid] = AgentState(
                     id=aid,
                     team=team,
@@ -268,7 +349,11 @@ class CTFArenaEnv:
         return self.get_observations()
 
     def apply_directives(self, team: str, directives: Dict[str, Dict]) -> None:
+        if not isinstance(directives, dict):
+            return
         for aid, spec in directives.items():
+            if not isinstance(spec, dict):
+                continue
             agent = self.agents.get(aid)
             if not agent or agent.team != team:
                 continue
@@ -276,9 +361,23 @@ class CTFArenaEnv:
             if role not in ROLE_TO_IDX:
                 role = "INTERCEPTOR"
             wp = spec.get("waypoint", agent.directive.waypoint)
-            wx = max(-self.HALF_W + 1.5, min(self.HALF_W - 1.5, float(wp[0])))
-            wz = max(-self.HALF_D + 1.5, min(self.HALF_D - 1.5, float(wp[1])))
-            aggr = max(0.1, min(1.0, float(spec.get("aggression", 0.7))))
+            wx, wz = agent.directive.waypoint
+            if isinstance(wp, (list, tuple)) and len(wp) >= 2:
+                try:
+                    cand_x = float(wp[0])
+                    cand_z = float(wp[1])
+                    if math.isfinite(cand_x) and math.isfinite(cand_z):
+                        wx = max(-self.half_w + 1.5, min(self.half_w - 1.5, cand_x))
+                        wz = max(-self.half_d + 1.5, min(self.half_d - 1.5, cand_z))
+                except (TypeError, ValueError):
+                    pass
+            try:
+                raw_aggr = float(spec.get("aggression", 0.7))
+                if not math.isfinite(raw_aggr):
+                    raw_aggr = 0.7
+            except (TypeError, ValueError):
+                raw_aggr = 0.7
+            aggr = max(0.1, min(1.0, raw_aggr))
             thought = str(spec.get("thought", f"{role.title()} order"))[:72]
             agent.directive = Directive(role=role, waypoint=(wx, wz), aggression=aggr, thought=thought)
 
@@ -326,13 +425,13 @@ class CTFArenaEnv:
         best = max_dist
         # Arena outer walls
         if rdx > 1e-6:
-            best = min(best, (self.HALF_W - x) / rdx)
+            best = min(best, (self.half_w - x) / rdx)
         elif rdx < -1e-6:
-            best = min(best, (-self.HALF_W - x) / rdx)
+            best = min(best, (-self.half_w - x) / rdx)
         if rdz > 1e-6:
-            best = min(best, (self.HALF_D - z) / rdz)
+            best = min(best, (self.half_d - z) / rdz)
         elif rdz < -1e-6:
-            best = min(best, (-self.HALF_D - z) / rdz)
+            best = min(best, (-self.half_d - z) / rdz)
 
         # Obstacles slab intersection
         for obs in self.obstacles:
@@ -364,21 +463,21 @@ class CTFArenaEnv:
     def _resolve_agent_collisions(self, agent: AgentState) -> bool:
         bumped = False
         r = self.AGENT_RADIUS
-        if agent.x < -self.HALF_W + r:
-            agent.x = -self.HALF_W + r
+        if agent.x < -self.half_w + r:
+            agent.x = -self.half_w + r
             agent.vx = 0.0
             bumped = True
-        elif agent.x > self.HALF_W - r:
-            agent.x = self.HALF_W - r
+        elif agent.x > self.half_w - r:
+            agent.x = self.half_w - r
             agent.vx = 0.0
             bumped = True
 
-        if agent.z < -self.HALF_D + r:
-            agent.z = -self.HALF_D + r
+        if agent.z < -self.half_d + r:
+            agent.z = -self.half_d + r
             agent.vz = 0.0
             bumped = True
-        elif agent.z > self.HALF_D - r:
-            agent.z = self.HALF_D - r
+        elif agent.z > self.half_d - r:
+            agent.z = self.half_d - r
             agent.vz = 0.0
             bumped = True
 
@@ -457,8 +556,8 @@ class CTFArenaEnv:
         best_corner = (tx, tz)
         best_cost = 1e9
         for cx, cz in corners:
-            cx = max(-self.HALF_W + 1.1, min(self.HALF_W - 1.1, cx))
-            cz = max(-self.HALF_D + 1.1, min(self.HALF_D - 1.1, cz))
+            cx = max(-self.half_w + 1.1, min(self.half_w - 1.1, cx))
+            cz = max(-self.half_d + 1.1, min(self.half_d - 1.1, cz))
             d1 = math.hypot(cx - x, cz - z)
             if d1 < 0.35:
                 continue
@@ -485,16 +584,17 @@ class CTFArenaEnv:
         obs = np.zeros(OBS_DIM, dtype=np.float32)
 
         # 1. Self state (10)
-        obs[0] = (agent.x / self.HALF_W) * sign
-        obs[1] = (agent.z / self.HALF_D) * sign
+        obs[0] = (agent.x / self.half_w) * sign
+        obs[1] = (agent.z / self.half_d) * sign
         obs[2] = (agent.vx / 15.0) * sign
         obs[3] = (agent.vz / 15.0) * sign
         obs[4] = (agent.hp / 100.0) if agent.alive else 0.0
         obs[5] = 1.0 if agent.carrying_flag else 0.0
-        obs[6] = 1.0 if (agent.alive and agent.fire_cd <= 0.0) else 0.0
-        obs[7] = 1.0 if (agent.alive and agent.dash_cd <= 0.0) else 0.0
+        # Readiness = "can act on the next tick" (cooldowns tick down by DT before actions apply)
+        obs[6] = 1.0 if (agent.alive and agent.fire_cd <= self.DT + 1e-6) else 0.0
+        obs[7] = 1.0 if (agent.alive and agent.dash_cd <= self.DT + 1e-6) else 0.0
         obs[8] = 1.0 if agent.boost_timer > 0.0 else 0.0
-        obs[9] = self.time_left / self.ROUND_DURATION
+        obs[9] = self.time_left / self.round_duration
 
         # 2. LLM Commander directive with obstacle-aware unit steering vector (8)
         r_idx = ROLE_TO_IDX.get(agent.directive.role, 0)
@@ -507,24 +607,24 @@ class CTFArenaEnv:
         if sdist > 1e-4:
             obs[14] = (sdx / sdist) * sign
             obs[15] = (sdz / sdist) * sign
-        obs[16] = min(1.5, path_dist / 30.0)
+        obs[16] = min(1.5, path_dist / (self.half_w * 1.25))
         obs[17] = agent.directive.aggression
 
         # 3. Flags (8)
         ef = self.flags[enemy_team]
         ef_dx = ef.x - agent.x
         ef_dz = ef.z - agent.z
-        obs[18] = (ef_dx / (self.HALF_W * 2.0)) * sign
-        obs[19] = (ef_dz / (self.HALF_D * 2.0)) * sign
-        obs[20] = min(1.5, math.hypot(ef_dx, ef_dz) / 48.0)
+        obs[18] = (ef_dx / (self.half_w * 2.0)) * sign
+        obs[19] = (ef_dz / (self.half_d * 2.0)) * sign
+        obs[20] = min(1.5, math.hypot(ef_dx, ef_dz) / (self.half_w * 2.0))
         obs[21] = 1.0 if ef.at_base else (0.5 if ef.carrier_id is None else 0.0)
 
         of = self.flags[agent.team]
         of_dx = of.x - agent.x
         of_dz = of.z - agent.z
-        obs[22] = (of_dx / (self.HALF_W * 2.0)) * sign
-        obs[23] = (of_dz / (self.HALF_D * 2.0)) * sign
-        obs[24] = min(1.5, math.hypot(of_dx, of_dz) / 48.0)
+        obs[22] = (of_dx / (self.half_w * 2.0)) * sign
+        obs[23] = (of_dz / (self.half_d * 2.0)) * sign
+        obs[24] = min(1.5, math.hypot(of_dx, of_dz) / (self.half_w * 2.0))
         obs[25] = 1.0 if of.at_base else 0.0
 
         # 4. Nearest 2 alive enemies (10)
@@ -533,16 +633,22 @@ class CTFArenaEnv:
             for other in self.agents.values()
             if other.team == enemy_team and other.alive
         ]
-        enemies.sort(key=lambda e: (e.x - agent.x) ** 2 + (e.z - agent.z) ** 2)
-        for idx in range(min(2, len(enemies))):
-            en = enemies[idx]
+        # Visible-first ordering: an in-range enemy with clear line of sight is always
+        # surfaced in the 2 enemy slots, even if closer enemies are hidden behind cover.
+        enemy_info = []
+        for en in enemies:
+            en_dist = math.hypot(en.x - agent.x, en.z - agent.z)
+            visible = en_dist <= self.BLASTER_RANGE and self.has_line_of_sight(agent.x, agent.z, en.x, en.z)
+            enemy_info.append((0 if visible else 1, en_dist, en, visible))
+        enemy_info.sort(key=lambda t: (t[0], t[1]))
+        enemies = [t[2] for t in enemy_info]
+        for idx in range(min(2, len(enemy_info))):
+            _, en_dist, en, visible = enemy_info[idx]
             base_i = 26 + idx * 5
-            obs[base_i] = ((en.x - agent.x) / self.HALF_W) * sign
-            obs[base_i + 1] = ((en.z - agent.z) / self.HALF_D) * sign
+            obs[base_i] = ((en.x - agent.x) / self.half_w) * sign
+            obs[base_i + 1] = ((en.z - agent.z) / self.half_d) * sign
             obs[base_i + 2] = en.hp / 100.0
-            obs[base_i + 3] = (
-                1.0 if self.has_line_of_sight(agent.x, agent.z, en.x, en.z) else 0.0
-            )
+            obs[base_i + 3] = 1.0 if visible else 0.0
             obs[base_i + 4] = 1.0 if en.carrying_flag else 0.0
 
         # 5. Incoming enemy projectile danger sensor (3)
@@ -590,33 +696,41 @@ class CTFArenaEnv:
                 return math.atan2(world_mdz, world_mdx)
             return 0.0 if agent.team == "blue" else math.pi
 
-        # Sort enemies by distance, preferring visible ones
+        # Only lock onto enemies with clear LOS within blaster range
         visible = [
-            e for e in enemies if self.has_line_of_sight(agent.x, agent.z, e.x, e.z)
+            e
+            for e in enemies
+            if math.hypot(e.x - agent.x, e.z - agent.z) <= self.BLASTER_RANGE
+            and self.has_line_of_sight(agent.x, agent.z, e.x, e.z)
         ]
-        pool = visible if visible else enemies
+        if not visible:
+            if abs(world_mdx) > 1e-4 or abs(world_mdz) > 1e-4:
+                return math.atan2(world_mdz, world_mdx)
+            return 0.0 if agent.team == "blue" else math.pi
 
         if aim_mode == 2:
             # Priority target: flag carrier first, else lowest HP
-            carriers = [e for e in pool if e.carrying_flag]
+            carriers = [e for e in visible if e.carrying_flag]
             target = (
                 carriers[0]
                 if carriers
-                else min(pool, key=lambda e: e.hp + 0.04 * math.hypot(e.x - agent.x, e.z - agent.z))
+                else min(visible, key=lambda e: e.hp + 0.04 * math.hypot(e.x - agent.x, e.z - agent.z))
             )
         else:
-            target = min(pool, key=lambda e: (e.x - agent.x) ** 2 + (e.z - agent.z) ** 2)
+            target = min(visible, key=lambda e: (e.x - agent.x) ** 2 + (e.z - agent.z) ** 2)
 
         dist = math.hypot(target.x - agent.x, target.z - agent.z)
         lead_t = min(0.45, dist / 23.0)
         tx = target.x + target.vx * lead_t
         tz = target.z + target.vz * lead_t
+        if not self.has_line_of_sight(agent.x, agent.z, tx, tz):
+            tx, tz = target.x, target.z
         angle = math.atan2(tz - agent.z, tx - agent.x)
 
-        if aim_mode == 3:
-            angle += 0.36
-        elif aim_mode == 4:
-            angle -= 0.36
+        if aim_mode in (3, 4):
+            cand = angle + (0.36 if aim_mode == 3 else -0.36)
+            if self._ray_clearance(agent.x, agent.z, math.cos(cand), math.sin(cand), max_dist=3.6) > 0.45:
+                angle = cand
         return angle
 
     def step(
@@ -627,6 +741,8 @@ class CTFArenaEnv:
         dt = self.DT
         self.events = []
         rewards: Dict[str, float] = {aid: 0.0 for aid in self.agent_order}
+        # Immediate shot-outcome reward per agent (0.0 when the trigger was not pulled)
+        self.trigger_rewards: Dict[str, float] = {aid: 0.0 for aid in self.agent_order}
 
         prev_subtarget: Dict[str, Tuple[float, float, float]] = {}
         for aid, agent in self.agents.items():
@@ -682,8 +798,8 @@ class CTFArenaEnv:
 
             # Dash trigger
             if dash_btn == 1 and agent.dash_cd <= 0.0 and (abs(world_mdx) > 0.01 or abs(world_mdz) > 0.01):
-                agent.dash_cd = 3.0
-                agent.dash_active_timer = 0.22
+                agent.dash_cd = self.timers.abilities.dash_cooldown_sec
+                agent.dash_active_timer = self.timers.abilities.dash_duration_sec
                 agent.vx = world_mdx * 16.5
                 agent.vz = world_mdz * 16.5
                 agent.vy = 2.8
@@ -726,7 +842,7 @@ class CTFArenaEnv:
                 bx, bz = self.base_positions[agent.team]
                 if math.hypot(agent.x - bx, agent.z - bz) <= 3.3:
                     agent.reload_acc += dt
-                    if agent.reload_acc >= 0.95:
+                    if agent.reload_acc >= self.timers.abilities.base_ammo_reload_sec:
                         agent.reload_acc = 0.0
                         was_low = agent.ammo <= 2
                         agent.ammo = min(agent.max_ammo, agent.ammo + 1)
@@ -735,18 +851,32 @@ class CTFArenaEnv:
                 else:
                     agent.reload_acc = 0.0
 
-            # Finite-ammo pulse blaster
+            # Finite-ammo pulse blaster (no firing rules: every trigger pull with ammo fires;
+            # trigger discipline is learned purely from the reward signal during training)
             if fire_btn == 1 and agent.fire_cd <= 0.0:
                 if self.ammo_mode != "unlimited" and agent.ammo <= 0:
-                    agent.fire_cd = 0.25
-                    rewards[aid] -= 0.06
+                    agent.fire_cd = self.timers.abilities.empty_fire_cooldown_sec
+                    rewards[aid] -= 0.20
+                    self.trigger_rewards[aid] = -0.20
                 else:
-                    agent.fire_cd = 0.50
+                    ca = math.cos(agent.aim_angle)
+                    sa = math.sin(agent.aim_angle)
+                    enemy_team = "amber" if agent.team == "blue" else "blue"
+                    has_target = any(
+                        e.alive
+                        and math.hypot(e.x - agent.x, e.z - agent.z) <= self.BLASTER_RANGE
+                        and self.has_line_of_sight(agent.x, agent.z, e.x, e.z)
+                        for e in self.agents.values()
+                        if e.team == enemy_team
+                    )
+                    aim_clear = (
+                        self._ray_clearance(agent.x, agent.z, ca, sa, max_dist=self.BLASTER_RANGE)
+                        * self.BLASTER_RANGE
+                    )
+                    agent.fire_cd = self.timers.abilities.fire_cooldown_sec
                     if self.ammo_mode != "unlimited":
                         agent.ammo = max(0, agent.ammo - 1)
                     agent.shots_fired += 1
-                    ca = math.cos(agent.aim_angle)
-                    sa = math.sin(agent.aim_angle)
                     bolt_speed = 23.0
                     self.projectiles.append(
                         Projectile(
@@ -758,22 +888,25 @@ class CTFArenaEnv:
                             z=agent.z + sa * 0.85,
                             vx=ca * bolt_speed,
                             vz=sa * bolt_speed,
+                            ttl=self.timers.abilities.projectile_ttl_sec,
                         )
                     )
                     self._proj_seq += 1
-                    enemy_team = "amber" if agent.team == "blue" else "blue"
-                    has_target = any(
-                        e.alive
-                        and math.hypot(e.x - agent.x, e.z - agent.z) <= 18.0
-                        and self.has_line_of_sight(agent.x, agent.z, e.x, e.z)
-                        for e in self.agents.values()
-                        if e.team == enemy_team
-                    )
-                    if has_target:
-                        rewards[aid] += 0.10 * focus["combat"]
+                    if has_target and aim_clear >= 1.5:
+                        shot_r = 0.35 * focus["combat"]
                     else:
-                        waste_pen = -0.02 if self.ammo_mode == "unlimited" else (-0.34 if agent.ammo <= 2 else -0.24)
-                        rewards[aid] += waste_pen
+                        shot_r = (
+                            -0.05
+                            if self.ammo_mode == "unlimited"
+                            else (-0.75 if agent.ammo <= 2 else -0.55)
+                        )
+                    rewards[aid] += shot_r
+                    # Trigger-credit channel: immediate shot outcome plus the wall-spark
+                    # penalty this bolt will incur later (aim ray blocked by cover, no target).
+                    wall_bound = (not has_target) and aim_clear < self.BLASTER_RANGE * 0.97
+                    self.trigger_rewards[aid] = shot_r + (
+                        (-0.05 if self.ammo_mode == "unlimited" else -0.25) if wall_bound else 0.0
+                    )
 
             # Dense potential shaping toward obstacle-free steering subtarget
             if aid in prev_subtarget:
@@ -811,7 +944,7 @@ class CTFArenaEnv:
             p.x += p.vx * dt
             p.z += p.vz * dt
 
-            if abs(p.x) > self.HALF_W or abs(p.z) > self.HALF_D:
+            if abs(p.x) > self.half_w or abs(p.z) > self.half_d:
                 continue
 
             hit_wall = False
@@ -820,6 +953,8 @@ class CTFArenaEnv:
                     hit_wall = True
                     break
             if hit_wall:
+                if p.owner_id in rewards:
+                    rewards[p.owner_id] -= 0.05 if self.ammo_mode == "unlimited" else 0.25
                 self.events.append({"type": "wall_spark", "x": round(p.x, 2), "z": round(p.z, 2), "team": p.team})
                 continue
 
@@ -881,7 +1016,7 @@ class CTFArenaEnv:
                     continue
                 if math.hypot(agent.x - pad.x, agent.z - pad.z) <= pad.radius + self.AGENT_RADIUS * 0.6:
                     if pad.kind == "boost":
-                        agent.boost_timer = 3.2
+                        agent.boost_timer = self.timers.abilities.boost_duration_sec
                         pad.cooldown = pad.respawn_time
                         rewards[agent.id] += 0.65
                         self.events.append({"type": "pad", "kind": "boost", "agent": agent.id, "x": pad.x, "z": pad.z})
@@ -910,7 +1045,7 @@ class CTFArenaEnv:
                 else:
                     flag.carrier_id = None
                     carrier.carrying_flag = False
-                    flag.dropped_timer = 14.0
+                    flag.dropped_timer = self.timers.flag_auto_return_sec
             elif not flag.at_base:
                 flag.dropped_timer -= dt
                 if flag.dropped_timer <= 0.0:
@@ -968,12 +1103,12 @@ class CTFArenaEnv:
         # 7. Round clock & victory check
         self.time_left = max(0.0, self.time_left - dt)
         round_done = (
-            self.scores["blue"] >= self.SCORE_TO_WIN
-            or self.scores["amber"] >= self.SCORE_TO_WIN
+            self.scores["blue"] >= self.score_to_win
+            or self.scores["amber"] >= self.score_to_win
             or self.time_left <= 0.0
         )
 
-        info: Dict = {"events": self.events, "round_done": round_done}
+        info: Dict = {"events": self.events, "round_done": round_done, "trigger_rewards": self.trigger_rewards}
         if round_done:
             winner = "draw"
             if self.scores["blue"] > self.scores["amber"]:
@@ -995,7 +1130,7 @@ class CTFArenaEnv:
     ) -> None:
         victim.hp = 0.0
         victim.alive = False
-        victim.respawn_timer = 4.0
+        victim.respawn_timer = self.timers.bot_respawn_sec
         victim.deaths += 1
         victim.vx = victim.vz = 0.0
         rewards[victim.id] -= 2.2 * self.reward_focus[victim.team]["survival"]
@@ -1010,7 +1145,7 @@ class CTFArenaEnv:
             ef.carrier_id = None
             ef.at_base = False
             ef.x, ef.z = victim.x, victim.z
-            ef.dropped_timer = 14.0
+            ef.dropped_timer = self.timers.flag_auto_return_sec
             victim.carrying_flag = False
             self.events.append({"type": "flag_dropped", "team": enemy_team, "x": round(victim.x, 2), "z": round(victim.z, 2)})
 
@@ -1037,6 +1172,13 @@ class CTFArenaEnv:
 
         return {
             "team": team,
+            "arena": {
+                "half_w": self.half_w,
+                "half_d": self.half_d,
+                "team_size": self.team_size,
+                "own_base": list(self.base_positions[team]),
+                "enemy_base": list(self.base_positions[enemy_team]),
+            },
             "round": self.round_number,
             "time_left_sec": round(self.time_left, 1),
             "score": {"us": self.scores[team], "enemy": self.scores[enemy_team]},
@@ -1061,6 +1203,7 @@ class CTFArenaEnv:
                 {
                     "id": e.id,
                     "alive": e.alive,
+                    "respawn_in": round(e.respawn_timer, 1) if not e.alive else 0.0,
                     "hp": round(e.hp),
                     "ammo": e.ammo,
                     "pos": [round(e.x, 1), round(e.z, 1)],
@@ -1170,8 +1313,9 @@ class CTFArenaEnv:
 
     def serialize_map_layout(self) -> Dict:
         return {
-            "half_w": self.HALF_W,
-            "half_d": self.HALF_D,
+            "half_w": self.half_w,
+            "half_d": self.half_d,
+            "team_size": self.team_size,
             "bases": self.base_positions,
             "obstacles": [
                 {

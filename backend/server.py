@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .config import load_arena_config, load_timer_config
 from .env import CTFArenaEnv, Directive
 from .llm_commander import StrategicCommander
 from .rl_agent import PPOEngine
@@ -45,8 +46,10 @@ class TrainRequest(BaseModel):
 
 class MatchCoordinator:
     def __init__(self) -> None:
-        self.env = CTFArenaEnv(seed=7)
-        self.ppo = PPOEngine(checkpoint_path=CHECKPOINT_PATH)
+        self.timers = load_timer_config()
+        self.arena = load_arena_config()
+        self.env = CTFArenaEnv(seed=7, timers=self.timers, arena=self.arena)
+        self.ppo = PPOEngine(checkpoint_path=CHECKPOINT_PATH, timers=self.timers, arena=self.arena)
         self.commander = StrategicCommander()
 
         # Team architectures: "hybrid" (LLM+RL), "rl_only" (Trained RL only), "rookie" (Untrained RL)
@@ -70,9 +73,10 @@ class MatchCoordinator:
         self._loop_task: Optional[asyncio.Task] = None
 
     async def initialize(self) -> None:
+        horizon = 256 if self.env.team_size >= 5 else 384
         if self.ppo.total_agent_steps == 0:
-            # Bootstrap initial CPU PPO reflexes (~27k agent steps in ~2.5s)
-            await asyncio.to_thread(self.ppo.train_burst, 12, 384)
+            # Bootstrap initial CPU PPO reflexes
+            await asyncio.to_thread(self.ppo.train_burst, 12, horizon)
         # Issue initial strategic plans
         for team in ("blue", "amber"):
             if self.team_modes[team] == "hybrid":
@@ -81,33 +85,34 @@ class MatchCoordinator:
     def _apply_static_rl_only_directives(self, team: str) -> None:
         """Static baseline roles when System-2 Strategic Commander is disabled."""
         prefix = "B" if team == "blue" else "A"
-        enemy_bx = 20.0 if team == "blue" else -20.0
-        own_bx = -20.0 if team == "blue" else 20.0
+        enemy_team = "amber" if team == "blue" else "blue"
+        enemy_bx = self.env.base_positions[enemy_team][0]
+        own_bx = self.env.base_positions[team][0]
         mode_label = self.team_modes[team]
         tag = "No commander (RL only)" if mode_label == "rl_only" else "Untrained rookie net"
-        self.env.apply_directives(
-            team,
-            {
-                f"{prefix}1": {
-                    "role": "STRIKER",
-                    "waypoint": [enemy_bx * 0.85, 0.0],
-                    "aggression": 0.75,
-                    "thought": tag,
-                },
-                f"{prefix}2": {
-                    "role": "INTERCEPTOR",
-                    "waypoint": [0.0, 0.0],
-                    "aggression": 0.75,
-                    "thought": tag,
-                },
-                f"{prefix}3": {
-                    "role": "GUARDIAN",
-                    "waypoint": [own_bx * 0.8, 0.0],
-                    "aggression": 0.5,
-                    "thought": tag,
-                },
-            },
-        )
+        dirs = {}
+        role_cycle = ("STRIKER", "INTERCEPTOR", "GUARDIAN")
+        for slot in range(self.env.team_size):
+            role = role_cycle[slot % 3]
+            spread = 0.0
+            if self.env.team_size > 3:
+                spread = ((slot % 3) - 1) * (self.env.half_d * 0.35)
+            if role == "STRIKER":
+                wp = [round(enemy_bx * 0.85, 1), round(spread, 1)]
+                aggr = 0.75
+            elif role == "INTERCEPTOR":
+                wp = [0.0, round(spread, 1)]
+                aggr = 0.75
+            else:
+                wp = [round(own_bx * 0.8, 1), round(spread * 0.6, 1)]
+                aggr = 0.5
+            dirs[f"{prefix}{slot + 1}"] = {
+                "role": role,
+                "waypoint": wp,
+                "aggression": aggr,
+                "thought": tag,
+            }
+        self.env.apply_directives(team, dirs)
 
     async def _run_commander_for_team(self, team: str, reason: str = "periodic") -> None:
         if self._commander_inflight[team] or self.team_modes[team] != "hybrid":
@@ -179,7 +184,8 @@ class MatchCoordinator:
                 "blue": dict(self.env.reward_focus["blue"]),
                 "amber": dict(self.env.reward_focus["amber"]),
             }
-            metrics = await asyncio.to_thread(self.ppo.train_burst, updates, 384)
+            horizon = 256 if self.env.team_size >= 5 else 384
+            metrics = await asyncio.to_thread(self.ppo.train_burst, updates, horizon)
         finally:
             self.is_training = False
 
@@ -209,6 +215,7 @@ class MatchCoordinator:
                 substeps = 2
 
             urgent_flag_event = False
+            urgent_pick_event = False
             round_finished_info: Optional[Dict[str, Any]] = None
 
             for _ in range(substeps):
@@ -244,6 +251,8 @@ class MatchCoordinator:
                 for ev in info.get("events", ()):
                     if ev["type"] in ("flag_taken", "flag_dropped", "flag_returned", "flag_captured"):
                         urgent_flag_event = True
+                    elif ev["type"] == "elimination":
+                        urgent_pick_event = True
 
                 if round_done:
                     round_finished_info = info
@@ -280,7 +289,7 @@ class MatchCoordinator:
                         "status": self.get_status_payload(),
                     }
                 )
-                await asyncio.sleep(1.8)
+                await asyncio.sleep(self.timers.commander.round_end_pause_sec)
                 self.env.round_number += 1
                 self.env.reset_round(reset_match=False)
                 for team in ("blue", "amber"):
@@ -292,12 +301,20 @@ class MatchCoordinator:
 
             # Schedule non-blocking System-2 LLM Commander updates
             now_m = time.monotonic()
+            urgent_tactical_event = urgent_flag_event or urgent_pick_event
             for team in ("blue", "amber"):
                 if self.team_modes[team] != "hybrid":
                     continue
                 since_last = now_m - self._last_cmd_time[team]
-                if (urgent_flag_event and since_last >= 1.1) or since_last >= 3.8:
-                    reason = "flag_alert" if urgent_flag_event else "tactical_cycle"
+                if (
+                    urgent_tactical_event
+                    and since_last >= self.timers.commander.urgent_flag_interval_sec
+                ) or since_last >= self.timers.commander.periodic_interval_sec:
+                    reason = (
+                        "flag_alert"
+                        if urgent_flag_event
+                        else ("pick_alert" if urgent_pick_event else "tactical_cycle")
+                    )
                     asyncio.create_task(self._run_commander_for_team(team, reason=reason))
 
             elapsed = time.perf_counter() - loop_t0

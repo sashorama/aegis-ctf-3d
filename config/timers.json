@@ -1,0 +1,24 @@
+{
+  "round_duration_sec": 110.0,
+  "bot_respawn_sec": 10.0,
+  "flag_auto_return_sec": 14.0,
+  "pads": {
+    "boost_respawn_sec": 7.0,
+    "repair_respawn_sec": 9.0,
+    "ammo_respawn_sec": 10.0
+  },
+  "abilities": {
+    "fire_cooldown_sec": 0.5,
+    "empty_fire_cooldown_sec": 0.25,
+    "dash_cooldown_sec": 3.0,
+    "dash_duration_sec": 0.22,
+    "boost_duration_sec": 3.2,
+    "base_ammo_reload_sec": 0.95,
+    "projectile_ttl_sec": 0.78
+  },
+  "commander": {
+    "periodic_interval_sec": 3.8,
+    "urgent_flag_interval_sec": 1.1,
+    "round_end_pause_sec": 1.8
+  }
+}
