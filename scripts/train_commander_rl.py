@@ -15,15 +15,17 @@ Example:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import dataclasses
 import math
+import multiprocessing as mp
 import os
 import random
 import shutil
 import sys
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -493,10 +495,63 @@ def ppo_update(
     }
 
 
+_WORKER_STATE: Dict[str, Any] = {}
+
+
+def _init_rollout_worker(
+    bot_ckpt: str, ref_ckpt: str, arena_cfg: Any, timer_cfg: Any
+) -> None:
+    torch.set_num_threads(1)
+    bot_pol = load_bot_policy(bot_ckpt)
+    ref_cpu = load_commander_net(ref_ckpt).eval()
+    model_cpu = copy.deepcopy(ref_cpu).eval()
+    critic_cpu = MacroCritic(d_model=model_cpu.d_model).eval()
+    _WORKER_STATE.update(
+        {
+            "bot_pol": bot_pol,
+            "ref_cpu": ref_cpu,
+            "model_cpu": model_cpu,
+            "critic_cpu": critic_cpu,
+            "arena_cfg": arena_cfg,
+            "timer_cfg": timer_cfg,
+        }
+    )
+
+
+def _run_rollout_chunk(
+    payload: Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], List[Tuple[int, str]], float]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    model_sd, critic_sd, jobs, temperature = payload
+    st = _WORKER_STATE
+    st["model_cpu"].load_state_dict(model_sd)
+    st["critic_cpu"].load_state_dict(critic_sd)
+    st["model_cpu"].eval()
+    st["critic_cpu"].eval()
+
+    chunk_trans: List[Dict[str, Any]] = []
+    chunk_summs: List[Dict[str, Any]] = []
+    for seed, opp_kind in jobs:
+        trans, summ = rollout_round(
+            seed,
+            opp_kind,
+            st["model_cpu"],
+            st["ref_cpu"],
+            st["critic_cpu"],
+            st["bot_pol"],
+            st["arena_cfg"],
+            st["timer_cfg"],
+            temperature,
+        )
+        chunk_trans.extend(trans)
+        chunk_summs.append(summ)
+    return chunk_trans, chunk_summs
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Stage-2 PPO + KL-anchored RL for AegisCommanderNet")
     ap.add_argument("--iters", type=int, default=20, help="Number of RL iterations")
     ap.add_argument("--rounds-per-iter", type=int, default=12, help="7v7 rounds collected per iteration")
+    ap.add_argument("--workers", type=int, default=0, help="Parallel rollout workers (0 = auto)")
     ap.add_argument("--epochs", type=int, default=3, help="PPO epochs per iteration")
     ap.add_argument("--minibatch", type=int, default=64, help="PPO minibatch size")
     ap.add_argument("--lr", type=float, default=6e-5, help="Learning rate")
@@ -515,7 +570,10 @@ def main() -> None:
     args = ap.parse_args()
 
     device = pick_device(args.device)
-    torch.set_num_threads(max(1, min(8, (os.cpu_count() or 2))))
+    cpu_cnt = os.cpu_count() or 2
+    num_workers = args.workers if args.workers > 0 else max(1, min(cpu_cnt, 8))
+    num_workers = min(num_workers, max(1, args.rounds_per_iter))
+    torch.set_num_threads(1 if num_workers > 1 else max(1, min(8, cpu_cnt)))
     arena_cfg = load_arena_config()
     timer_cfg = load_timer_config()
     if args.respawn_sec is not None:
@@ -545,81 +603,106 @@ def main() -> None:
     )
 
     print(
-        f"Stage-2 Commander RL | train_device={device} | iters={args.iters} x {args.rounds_per_iter} rounds | "
+        f"Stage-2 Commander RL | train_device={device} | workers={num_workers} | "
+        f"iters={args.iters} x {args.rounds_per_iter} rounds | "
         f"respawn={timer_cfg.bot_respawn_sec:g}s | kl_coef={args.kl_coef} | lr={args.lr}",
         flush=True,
     )
 
     best_score = -1e9
     t_all = time.perf_counter()
-
-    for it in range(1, args.iters + 1):
-        t_it = time.perf_counter()
-        model_cpu.load_state_dict({k: v.cpu() for k, v in model_train.state_dict().items()})
-        critic_cpu.load_state_dict({k: v.cpu() for k, v in critic_train.state_dict().items()})
-        model_cpu.eval()
-        critic_cpu.eval()
-
-        # Opponent mix: 50% TacticalBrain, 25% frozen gemma4-distilled prior, 25% self-play
-        opp_schedule = (["tactical", "tactical", "prior", "self"] * ((args.rounds_per_iter + 3) // 4))[
-            : args.rounds_per_iter
-        ]
-        all_trans: List[Dict[str, Any]] = []
-        r_caps = r_opp_caps = r_kills = r_opp_kills = 0
-
-        for r_i, opp_kind in enumerate(opp_schedule):
-            seed = 20000 + it * 100 + r_i
-            trans, summ = rollout_round(
-                seed, opp_kind, model_cpu, ref_cpu, critic_cpu, bot_pol, arena_cfg, timer_cfg, args.temp
-            )
-            all_trans.extend(trans)
-            r_caps += summ["learn_caps"]
-            r_opp_caps += summ["opp_caps"]
-            r_kills += summ["learn_kills"]
-            r_opp_kills += summ["opp_kills"]
-
-        losses = ppo_update(
-            model_train,
-            ref_train,
-            critic_train,
-            opt,
-            all_trans,
-            device=device,
-            epochs=args.epochs,
-            minibatch_size=args.minibatch,
-            clip_coef=args.clip_coef,
-            kl_coef=args.kl_coef,
-            ent_coef=args.ent_coef,
-            vf_coef=0.5,
-        )
-        mean_ret = round(float(np.mean([t["ret"] for t in all_trans])), 2) if all_trans else 0.0
-        dt_it = round(time.perf_counter() - t_it, 1)
-
-        msg = (
-            f"Iter {it:2d}/{args.iters} ({dt_it:5.1f}s) | trans={len(all_trans):4d} | "
-            f"ret={mean_ret:+6.2f} | rollout caps={r_caps}-{r_opp_caps} kills={r_kills}-{r_opp_kills} | "
-            f"pg={losses['pg']:+.3f} kl={losses['kl']:.3f} vf={losses['vf']:.2f} ent={losses['ent']:.2f}"
+    pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
+    if num_workers > 1:
+        pool = concurrent.futures.ProcessPoolExecutor(
+            max_workers=num_workers,
+            mp_context=mp.get_context("spawn"),
+            initializer=_init_rollout_worker,
+            initargs=(args.bot_checkpoint, args.checkpoint, arena_cfg, timer_cfg),
         )
 
-        if it % args.eval_every == 0 or it == args.iters:
-            model_cpu.load_state_dict({k: v.cpu() for k, v in model_train.state_dict().items()})
-            critic_cpu.load_state_dict({k: v.cpu() for k, v in critic_train.state_dict().items()})
+    try:
+        for it in range(1, args.iters + 1):
+            t_it = time.perf_counter()
+            model_sd_cpu = {k: v.detach().cpu() for k, v in model_train.state_dict().items()}
+            critic_sd_cpu = {k: v.detach().cpu() for k, v in critic_train.state_dict().items()}
+            model_cpu.load_state_dict(model_sd_cpu)
+            critic_cpu.load_state_dict(critic_sd_cpu)
             model_cpu.eval()
-            ev = eval_vs_tactical(model_cpu, critic_cpu, bot_pol, arena_cfg, timer_cfg, n_rounds=args.eval_rounds)
-            msg += (
-                f" || EVAL vs Tactical: {ev['wins']}-{ev['losses']}-{ev['draws']} "
-                f"(caps {ev['caps_us']}-{ev['caps_opp']}, K {ev['kills_us']}-{ev['kills_opp']})"
-            )
-            if ev["score"] >= best_score:
-                best_score = ev["score"]
-                os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-                torch.save(
-                    {"model": model_cpu.state_dict(), "meta": {"stage": "rl_v2", "iter": it, "eval": ev}},
-                    args.out,
-                )
-                msg += " *saved*"
+            critic_cpu.eval()
 
-        print(msg, flush=True)
+            # Opponent mix: 50% TacticalBrain, 25% frozen gemma4-distilled prior, 25% self-play
+            opp_schedule = (["tactical", "tactical", "prior", "self"] * ((args.rounds_per_iter + 3) // 4))[
+                : args.rounds_per_iter
+            ]
+            jobs = [(20000 + it * 100 + r_i, opp_kind) for r_i, opp_kind in enumerate(opp_schedule)]
+            all_trans: List[Dict[str, Any]] = []
+            summs: List[Dict[str, Any]] = []
+
+            if pool is not None:
+                chunks: List[List[Tuple[int, str]]] = [jobs[i::num_workers] for i in range(num_workers)]
+                chunks = [c for c in chunks if c]
+                payloads = [(model_sd_cpu, critic_sd_cpu, c, args.temp) for c in chunks]
+                for c_trans, c_summs in pool.map(_run_rollout_chunk, payloads):
+                    all_trans.extend(c_trans)
+                    summs.extend(c_summs)
+            else:
+                for seed, opp_kind in jobs:
+                    trans, summ = rollout_round(
+                        seed, opp_kind, model_cpu, ref_cpu, critic_cpu, bot_pol, arena_cfg, timer_cfg, args.temp
+                    )
+                    all_trans.extend(trans)
+                    summs.append(summ)
+
+            r_caps = sum(s["learn_caps"] for s in summs)
+            r_opp_caps = sum(s["opp_caps"] for s in summs)
+            r_kills = sum(s["learn_kills"] for s in summs)
+            r_opp_kills = sum(s["opp_kills"] for s in summs)
+
+            losses = ppo_update(
+                model_train,
+                ref_train,
+                critic_train,
+                opt,
+                all_trans,
+                device=device,
+                epochs=args.epochs,
+                minibatch_size=args.minibatch,
+                clip_coef=args.clip_coef,
+                kl_coef=args.kl_coef,
+                ent_coef=args.ent_coef,
+                vf_coef=0.5,
+            )
+            mean_ret = round(float(np.mean([t["ret"] for t in all_trans])), 2) if all_trans else 0.0
+            dt_it = round(time.perf_counter() - t_it, 1)
+
+            msg = (
+                f"Iter {it:2d}/{args.iters} ({dt_it:5.1f}s) | trans={len(all_trans):4d} | "
+                f"ret={mean_ret:+6.2f} | rollout caps={r_caps}-{r_opp_caps} kills={r_kills}-{r_opp_kills} | "
+                f"pg={losses['pg']:+.3f} kl={losses['kl']:.3f} vf={losses['vf']:.2f} ent={losses['ent']:.2f}"
+            )
+
+            if it % args.eval_every == 0 or it == args.iters:
+                model_cpu.load_state_dict({k: v.detach().cpu() for k, v in model_train.state_dict().items()})
+                critic_cpu.load_state_dict({k: v.detach().cpu() for k, v in critic_train.state_dict().items()})
+                model_cpu.eval()
+                ev = eval_vs_tactical(model_cpu, critic_cpu, bot_pol, arena_cfg, timer_cfg, n_rounds=args.eval_rounds)
+                msg += (
+                    f" || EVAL vs Tactical: {ev['wins']}-{ev['losses']}-{ev['draws']} "
+                    f"(caps {ev['caps_us']}-{ev['caps_opp']}, K {ev['kills_us']}-{ev['kills_opp']})"
+                )
+                if ev["score"] >= best_score:
+                    best_score = ev["score"]
+                    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+                    torch.save(
+                        {"model": model_cpu.state_dict(), "meta": {"stage": "rl_v2", "iter": it, "eval": ev}},
+                        args.out,
+                    )
+                    msg += " *saved*"
+
+            print(msg, flush=True)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     print(f"Done in {time.perf_counter() - t_all:.1f}s | best_eval_score={best_score} -> {args.out}", flush=True)
 
